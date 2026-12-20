@@ -4,9 +4,12 @@ import type { DeliveryEvent, Match, Player } from '../types/cricket';
 import {
   buildMatchTextSummary,
   computeInnings,
-  DISMISSAL_LABELS,
   getMatchSidesForInnings,
 } from '../engine/scoring';
+import {
+  getDeliveryDismissalDisplay,
+  getOverBowlerNames,
+} from '../utils/scoringUi';
 
 interface ScorecardViewProps {
   match: Match;
@@ -415,7 +418,7 @@ export const ScorecardView: React.FC<ScorecardViewProps> = ({
               <div key={ov.overNumber} className="p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                 <div>
                   <div className="text-sm font-semibold">
-                    Over {ov.overNumber} · {playerMap.get(ov.bowlerId)?.name || 'Bowler'}
+                    Over {ov.overNumber} · {getOverBowlerNames(ov, (id) => playerMap.get(id)?.name || 'Bowler')}
                     {ov.isMaiden ? ' · Maiden' : ''}
                   </div>
                   <div className="text-xs text-[#526059] dark:text-[#8FA098] font-mono-num mt-0.5">
@@ -476,11 +479,21 @@ export const ScorecardView: React.FC<ScorecardViewProps> = ({
                     <span className="font-medium">
                       {playerNameMap[d.event.bowlerId] || 'Bowler'} to {playerNameMap[d.event.strikerId] || 'Batter'}
                     </span>
-                    {d.event.wicket && (
-                      <span className="text-[#C02E2E] dark:text-[#EF5350] ml-1.5 font-medium">
-                        {DISMISSAL_LABELS[d.event.wicket.dismissalType]}
-                      </span>
-                    )}
+                    {(() => {
+                      const display = getDeliveryDismissalDisplay(d);
+                      if (!display.label) return null;
+                      return (
+                        <span
+                          className={
+                            display.isDisallowedFreeHit
+                              ? 'text-[#526059] dark:text-[#8FA098] ml-1.5 italic'
+                              : 'text-[#C02E2E] dark:text-[#EF5350] ml-1.5 font-medium'
+                          }
+                        >
+                          {display.label}
+                        </span>
+                      );
+                    })()}
                     {d.event.extraType && (
                       <span className="text-[#B45309] dark:text-[#F59E0B] ml-1.5 capitalize">
                         ({d.event.extraType.replace('-', ' ')})

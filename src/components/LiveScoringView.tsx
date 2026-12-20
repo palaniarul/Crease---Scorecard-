@@ -28,6 +28,18 @@ import {
   getNextMatchDeliverySequence,
   refreshMatchSummary,
 } from '../db/database';
+import {
+  buildWicketDeliveryPayload,
+  canDismissNonStriker,
+  clampWicketRuns,
+  getAvailableDismissalOptions,
+  getDefaultDismissalType,
+  getDeliveryDismissalDisplay,
+  isNonDeliveryDismissal,
+  MAX_WICKET_RUNS,
+  normalizeWicketFormForDismissal,
+  supportsFielderSelection,
+} from '../utils/scoringUi';
 import { ConfirmModal } from './ConfirmModal';
 
 interface LiveScoringViewProps {
@@ -37,20 +49,6 @@ interface LiveScoringViewProps {
   onBack: () => void;
   onOpenScorecard: () => void;
 }
-
-const DISMISSAL_OPTIONS: DismissalType[] = [
-  'caught',
-  'bowled',
-  'lbw',
-  'run-out',
-  'stumped',
-  'caught-and-bowled',
-  'hit-wicket',
-  'retired-hurt',
-  'retired-out',
-  'obstructing-field',
-  'timed-out',
-];
 
 export const LiveScoringView: React.FC<LiveScoringViewProps> = ({
   match,
@@ -313,8 +311,30 @@ export const LiveScoringView: React.FC<LiveScoringViewProps> = ({
     if (saved) setExtraSheetType(null);
   };
 
+  const handleDismissalTypeChange = (nextType: DismissalType) => {
+    const normalized = normalizeWicketFormForDismissal(
+      {
+        dismissalType,
+        dismissedId,
+        fielderId,
+        wicketRuns,
+        wicketExtraType,
+        wicketCrossed,
+      },
+      nextType,
+      effStrikerId || ''
+    );
+    setDismissalType(normalized.dismissalType);
+    setDismissedId(normalized.dismissedId);
+    setFielderId(normalized.fielderId);
+    setWicketRuns(normalized.wicketRuns);
+    setWicketExtraType(normalized.wicketExtraType);
+    setWicketCrossed(normalized.wicketCrossed);
+  };
+
   const openWicketSheet = () => {
-    setDismissalType('caught');
+    const defaultType = getDefaultDismissalType(Boolean(activeInnings.nextBallIsFreeHit));
+    setDismissalType(defaultType);
     setDismissedId(effStrikerId || '');
     setFielderId('');
     setWicketRuns(0);
@@ -325,29 +345,26 @@ export const LiveScoringView: React.FC<LiveScoringViewProps> = ({
   };
 
   const handleConfirmWicket = async () => {
-    if (!dismissedId) return;
-    const isRunOut = dismissalType === 'run-out';
-    const isRetired = dismissalType === 'retired-hurt' || dismissalType === 'retired-out' || dismissalType === 'timed-out';
-    const saved = await recordDelivery({
-      batRuns: isRetired || wicketExtraType === 'wide' || wicketExtraType === 'bye' || wicketExtraType === 'leg-bye' ? 0 : wicketRuns,
-      extraType: isRetired || !wicketExtraType ? undefined : wicketExtraType,
-      extraRuns:
-        isRetired
-          ? 0
-          : wicketExtraType === 'wide' || wicketExtraType === 'bye' || wicketExtraType === 'leg-bye'
-          ? wicketRuns
-          : 0,
-      wicket: {
+    const validation = buildWicketDeliveryPayload(
+      {
         dismissalType,
-        dismissedPlayerId: dismissedId,
-        fielderId:
-          dismissalType === 'caught' || dismissalType === 'stumped' || dismissalType === 'run-out'
-            ? fielderId || undefined
-            : undefined,
-        crossed: isRunOut ? wicketCrossed : undefined,
-        nextBatterId: wicketNextBatterId || undefined,
+        dismissedId,
+        fielderId,
+        wicketRuns,
+        wicketExtraType,
+        wicketCrossed,
       },
-    });
+      {
+        isFreeHit: Boolean(activeInnings.nextBallIsFreeHit),
+        strikerId: effStrikerId || '',
+        nextBatterId: wicketNextBatterId,
+      }
+    );
+    if (!validation.ok) {
+      flashNotice(validation.error, 'error');
+      return;
+    }
+    const saved = await recordDelivery(validation.payload);
     if (saved) setWicketSheetOpen(false);
   };
 
@@ -545,15 +562,24 @@ export const LiveScoringView: React.FC<LiveScoringViewProps> = ({
         <div className="lg:col-span-7 space-y-4">
           {/* Broadcast Scoreboard Card */}
           <div className="rounded-2xl bg-[#10201A] dark:bg-[#131B17] border border-[#1E3B2F] dark:border-[#2B463B] p-5 text-white">
-            <div className="flex items-center justify-between gap-3 text-xs text-[#9CC4B1]">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[#9CC4B1]">
               <span className="font-semibold text-[#E6F2EC] truncate">
                 {activeSides.battingSide.name}
                 {activeInningsNumber === 2 ? ' · Chasing ' + (inn1.totalRuns + 1) : ' · 1st Innings'}
               </span>
-              <span className="shrink-0 font-mono-num">
-                {activeInnings.nextBallIsFreeHit ? 'FREE HIT · ' : ''}
-                CRR {activeInnings.runRate.toFixed(2)}
-              </span>
+              <div className="flex items-center gap-2 shrink-0">
+                {activeInnings.nextBallIsFreeHit && (
+                  <span
+                    role="status"
+                    className="inline-flex items-center rounded-md bg-[#F59E0B] px-2 py-0.5 text-[11px] font-bold tracking-wide text-[#111815] shadow-xs"
+                  >
+                    FREE HIT
+                  </span>
+                )}
+                <span className="font-mono-num">
+                  CRR {activeInnings.runRate.toFixed(2)}
+                </span>
+              </div>
             </div>
 
             <div className="mt-2 flex items-baseline justify-between gap-4">
@@ -729,7 +755,18 @@ export const LiveScoringView: React.FC<LiveScoringViewProps> = ({
                       </span>
                       <span className="truncate text-[#111815] dark:text-[#F1F5F3]">
                         {playerNameMap[d.event.bowlerId] || 'Bowler'} to {playerNameMap[d.event.strikerId] || 'Batter'}
-                        {d.event.wicket ? ` — ${DISMISSAL_LABELS[d.event.wicket.dismissalType]}` : ''}
+                        {(() => {
+                          const display = getDeliveryDismissalDisplay(d);
+                          if (!display.label) return null;
+                          if (display.isDisallowedFreeHit) {
+                            return (
+                              <span className="text-[#526059] dark:text-[#8FA098] italic">
+                                {` — ${display.label}`}
+                              </span>
+                            );
+                          }
+                          return ` — ${display.label}`;
+                        })()}
                       </span>
                     </div>
                     <span className="font-mono-num text-[#526059] dark:text-[#8FA098] shrink-0">
@@ -1151,7 +1188,7 @@ export const LiveScoringView: React.FC<LiveScoringViewProps> = ({
 
             {activeInnings.nextBallIsFreeHit && (
               <div className="text-xs font-medium text-[#B45309] dark:text-[#F59E0B] bg-[#B45309]/10 rounded-xl px-3 py-2">
-                Free Hit ball — only Run Out, Obstructing Field, or Retired dismissals apply under standard rules.
+                Free Hit active — only Run Out and Obstructing Field are valid delivery dismissals. Retired / Timed Out events keep the Free Hit.
               </div>
             )}
 
@@ -1162,12 +1199,15 @@ export const LiveScoringView: React.FC<LiveScoringViewProps> = ({
                 </label>
                 <select
                   value={dismissalType}
-                  onChange={(e) => setDismissalType(e.target.value as DismissalType)}
+                  onChange={(e) => handleDismissalTypeChange(e.target.value as DismissalType)}
                   className="w-full min-h-[44px] px-3 rounded-xl bg-[#F4F6F5] dark:bg-[#0B110E] border border-[#DFE4E1] dark:border-[#23302A] text-sm"
                 >
-                  {DISMISSAL_OPTIONS.map((dt) => (
+                  {getAvailableDismissalOptions(Boolean(activeInnings.nextBallIsFreeHit)).map((dt) => (
                     <option key={dt} value={dt}>
                       {DISMISSAL_LABELS[dt]}
+                      {activeInnings.nextBallIsFreeHit && isNonDeliveryDismissal(dt)
+                        ? ' (keeps Free Hit)'
+                        : ''}
                     </option>
                   ))}
                 </select>
@@ -1176,29 +1216,41 @@ export const LiveScoringView: React.FC<LiveScoringViewProps> = ({
               <div>
                 <label className="block text-xs font-medium text-[#526059] dark:text-[#8FA098] mb-1">
                   Batter dismissed
+                  {!canDismissNonStriker(dismissalType) && (
+                    <span className="ml-1.5 font-normal text-[#526059]/80 dark:text-[#8FA098]/80">
+                      (striker only)
+                    </span>
+                  )}
                 </label>
                 <div className="grid grid-cols-2 gap-2">
                   {[effStrikerId, effNonStrikerId]
                     .filter((id): id is string => Boolean(id))
-                    .map((id) => (
-                      <button
-                        key={id}
-                        type="button"
-                        onClick={() => setDismissedId(id)}
-                        className={`min-h-[44px] px-3 rounded-xl text-xs font-semibold border truncate ${
-                          dismissedId === id
-                            ? 'bg-[#C02E2E] text-white border-[#C02E2E]'
-                            : 'border-[#DFE4E1] dark:border-[#23302A]'
-                        }`}
-                      >
-                        {playerMap.get(id)?.shortName || 'Batter'}
-                        {id === effStrikerId ? ' *' : ''}
-                      </button>
-                    ))}
+                    .map((id) => {
+                      const isNonStriker = id !== effStrikerId;
+                      const blocked = isNonStriker && !canDismissNonStriker(dismissalType);
+                      return (
+                        <button
+                          key={id}
+                          type="button"
+                          disabled={blocked}
+                          onClick={() => {
+                            if (!blocked) setDismissedId(id);
+                          }}
+                          className={`min-h-[44px] px-3 rounded-xl text-xs font-semibold border truncate disabled:opacity-40 disabled:cursor-not-allowed ${
+                            dismissedId === id
+                              ? 'bg-[#C02E2E] text-white border-[#C02E2E]'
+                              : 'border-[#DFE4E1] dark:border-[#23302A]'
+                          }`}
+                        >
+                          {playerMap.get(id)?.shortName || 'Batter'}
+                          {id === effStrikerId ? ' *' : ''}
+                        </button>
+                      );
+                    })}
                 </div>
               </div>
 
-              {(dismissalType === 'caught' || dismissalType === 'stumped' || dismissalType === 'run-out') && (
+              {supportsFielderSelection(dismissalType) && (
                 <div>
                   <label className="block text-xs font-medium text-[#526059] dark:text-[#8FA098] mb-1">
                     Fielder / keeper
@@ -1226,9 +1278,10 @@ export const LiveScoringView: React.FC<LiveScoringViewProps> = ({
                       <input
                         type="number"
                         min={0}
-                        max={4}
+                        max={MAX_WICKET_RUNS}
+                        step={1}
                         value={wicketRuns}
-                        onChange={(e) => setWicketRuns(Number(e.target.value) || 0)}
+                        onChange={(e) => setWicketRuns(clampWicketRuns(e.target.value))}
                         className="w-full min-h-[42px] px-3 rounded-xl bg-[#F4F6F5] dark:bg-[#0B110E] border border-[#DFE4E1] dark:border-[#23302A] text-sm font-mono-num"
                       />
                     </div>
