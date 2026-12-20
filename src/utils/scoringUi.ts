@@ -28,8 +28,15 @@ export const DISMISSAL_OPTIONS: DismissalType[] = [
   'timed-out',
 ];
 
+/**
+ * Technical safety ceiling for per-delivery bat runs, extra runs, and run-out completed runs.
+ * Aligned with the existing backup validator (`src/utils/backup.ts`, 0..20) so saved deliveries
+ * always pass backup/restore validation without imposing an artificial six-run cap.
+ */
+export const MAX_DELIVERY_RUNS = 20;
+
 /** Maximum runs completed / overthrows accepted on a wicket delivery input. */
-export const MAX_WICKET_RUNS = 6;
+export const MAX_WICKET_RUNS = MAX_DELIVERY_RUNS;
 
 /** Dismissals/events where the non-striker can legally be recorded as dismissed or retired. */
 const NON_STRIKER_ALLOWED_DISMISSALS = new Set<DismissalType>([
@@ -108,6 +115,22 @@ export function getFreeHitDisallowedMessage(dismissalType: DismissalType): strin
   return `${DISMISSAL_LABELS[dismissalType]} is not allowed on a Free Hit. Choose Run Out, Obstructing Field, or a retirement event.`;
 }
 
+export function validateDeliveryRunCount(
+  raw: number,
+  label: string,
+  options?: { min?: number; max?: number }
+): { ok: true; value: number } | { ok: false; error: string } {
+  const min = options?.min ?? 0;
+  const max = options?.max ?? MAX_DELIVERY_RUNS;
+  if (typeof raw !== 'number' || !Number.isFinite(raw) || !Number.isInteger(raw)) {
+    return { ok: false, error: `${label} must be a whole number.` };
+  }
+  if (raw < min || raw > max) {
+    return { ok: false, error: `${label} must be between ${min} and ${max}.` };
+  }
+  return { ok: true, value: raw };
+}
+
 export function clampWicketRuns(raw: number | string, maxRuns = MAX_WICKET_RUNS): number {
   const numeric = typeof raw === 'string' ? Number(raw) : raw;
   if (!Number.isFinite(numeric)) return 0;
@@ -175,7 +198,17 @@ export function buildWicketDeliveryPayload(
   }
 
   const isRunOut = dismissalType === 'run-out';
-  const safeRuns = isRunOut ? clampWicketRuns(form.wicketRuns) : 0;
+  let safeRuns = 0;
+  if (isRunOut) {
+    const validatedRuns = validateDeliveryRunCount(form.wicketRuns, 'Runs completed', {
+      min: 0,
+      max: MAX_WICKET_RUNS,
+    });
+    if (!validatedRuns.ok) {
+      return validatedRuns;
+    }
+    safeRuns = validatedRuns.value;
+  }
   const extraType: ExtraType | undefined =
     isRunOut && form.wicketExtraType ? form.wicketExtraType : undefined;
 
@@ -268,7 +301,7 @@ export function getOverBowlerNames(
 // Phase 4B — Edit Ball Normalization, Safety & Sheet Gating
 // ============================================================
 
-export const MAX_EDIT_RUNS = 6;
+export const MAX_EDIT_RUNS = MAX_DELIVERY_RUNS;
 
 export type RecordDeliveryOutcome = 'saved' | 'blocked' | 'failed';
 
@@ -302,18 +335,17 @@ export function normalizeEditedDelivery(
 ): { ok: true; event: DeliveryEvent } | { ok: false; error: string } {
   const clean = stripDerivedDeliveryFields(event);
 
-  if (!Number.isFinite(clean.batRuns) || !Number.isInteger(clean.batRuns)) {
-    return { ok: false, error: 'Bat runs must be a whole number.' };
-  }
-  if (!Number.isFinite(clean.extraRuns) || !Number.isInteger(clean.extraRuns)) {
-    return { ok: false, error: 'Extra runs must be a whole number.' };
-  }
-  if (clean.batRuns < 0 || clean.batRuns > MAX_EDIT_RUNS) {
-    return { ok: false, error: `Bat runs must be between 0 and ${MAX_EDIT_RUNS}.` };
-  }
-  if (clean.extraRuns < 0 || clean.extraRuns > MAX_EDIT_RUNS) {
-    return { ok: false, error: `Extra runs must be between 0 and ${MAX_EDIT_RUNS}.` };
-  }
+  const batCheck = validateDeliveryRunCount(clean.batRuns, 'Bat runs', {
+    min: 0,
+    max: MAX_EDIT_RUNS,
+  });
+  if (!batCheck.ok) return batCheck;
+
+  const extraCheck = validateDeliveryRunCount(clean.extraRuns, 'Extra runs', {
+    min: 0,
+    max: MAX_EDIT_RUNS,
+  });
+  if (!extraCheck.ok) return extraCheck;
 
   switch (clean.extraType) {
     case undefined: {

@@ -32,8 +32,6 @@ import {
   applyEditExtraTypeChange,
   buildWicketDeliveryPayload,
   canDismissNonStriker,
-  clampEditRuns,
-  clampWicketRuns,
   getAvailableDismissalOptions,
   getDefaultDismissalType,
   getDeliveryDismissalDisplay,
@@ -1520,8 +1518,10 @@ export const LiveScoringView: React.FC<LiveScoringViewProps> = ({
                         min={0}
                         max={MAX_WICKET_RUNS}
                         step={1}
-                        value={wicketRuns}
-                        onChange={(e) => setWicketRuns(clampWicketRuns(e.target.value))}
+                        value={Number.isFinite(wicketRuns) ? wicketRuns : ''}
+                        onChange={(e) =>
+                          setWicketRuns(e.target.value === '' ? 0 : Number(e.target.value))
+                        }
                         className="w-full min-h-[42px] px-3 rounded-xl bg-[#F4F6F5] dark:bg-[#0B110E] border border-[#DFE4E1] dark:border-[#23302A] text-sm font-mono-num"
                       />
                     </div>
@@ -1761,10 +1761,13 @@ export const LiveScoringView: React.FC<LiveScoringViewProps> = ({
                     editingBall.extraType === 'bye' ||
                     editingBall.extraType === 'leg-bye'
                   }
-                  value={editingBall.batRuns}
+                  value={Number.isFinite(editingBall.batRuns) ? editingBall.batRuns : ''}
                   onChange={(e) => {
                     setEditBallError('');
-                    setEditingBall({ ...editingBall, batRuns: clampEditRuns(e.target.value) });
+                    setEditingBall({
+                      ...editingBall,
+                      batRuns: e.target.value === '' ? 0 : Number(e.target.value),
+                    });
                   }}
                   className="w-full min-h-[44px] px-3 rounded-xl bg-[#F4F6F5] dark:bg-[#0B110E] border border-[#DFE4E1] dark:border-[#23302A] font-mono-num disabled:opacity-50"
                 />
@@ -1806,10 +1809,13 @@ export const LiveScoringView: React.FC<LiveScoringViewProps> = ({
                 max={MAX_EDIT_RUNS}
                 step={1}
                 disabled={isSaving || !editingBall.extraType}
-                value={editingBall.extraRuns}
+                value={Number.isFinite(editingBall.extraRuns) ? editingBall.extraRuns : ''}
                 onChange={(e) => {
                   setEditBallError('');
-                  setEditingBall({ ...editingBall, extraRuns: clampEditRuns(e.target.value) });
+                  setEditingBall({
+                    ...editingBall,
+                    extraRuns: e.target.value === '' ? 0 : Number(e.target.value),
+                  });
                 }}
                 className="w-full min-h-[44px] px-3 rounded-xl bg-[#F4F6F5] dark:bg-[#0B110E] border border-[#DFE4E1] dark:border-[#23302A] font-mono-num disabled:opacity-50"
               />

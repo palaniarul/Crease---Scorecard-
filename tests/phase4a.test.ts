@@ -294,8 +294,8 @@ describe('Phase 4A — Stale run-out fields, numeric clamping, and striker-only 
     assert.equal(clampWicketRuns(Number.NaN), 0);
     assert.equal(clampWicketRuns(Number.POSITIVE_INFINITY), 0);
 
-    // Defensive clamping inside buildWicketDeliveryPayload as well
-    const res = buildWicketDeliveryPayload(
+    // Explicit rejection inside buildWicketDeliveryPayload for invalid fractional wicketRuns
+    const invalidRes = buildWicketDeliveryPayload(
       {
         dismissalType: 'run-out',
         dismissedId: 'p1',
@@ -306,8 +306,10 @@ describe('Phase 4A — Stale run-out fields, numeric clamping, and striker-only 
       },
       { isFreeHit: false, strikerId: 'p1' }
     );
-    assert.equal(res.ok, true);
-    if (res.ok) assert.equal(res.payload.batRuns, 2);
+    assert.equal(invalidRes.ok, false);
+    if (!invalidRes.ok) {
+      assert.match(invalidRes.error, /whole number/i);
+    }
 
     // Non-run-out submission zeroes leaked run-out fields even if called directly
     const leaked = buildWicketDeliveryPayload(

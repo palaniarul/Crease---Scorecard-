@@ -3,13 +3,17 @@ import assert from 'node:assert/strict';
 import { computeInnings } from '../src/engine/scoring.ts';
 import {
   applyEditExtraTypeChange,
+  buildWicketDeliveryPayload,
   clampEditRuns,
   getInitialInningsBreakSelection,
   isMatchWritable,
+  MAX_DELIVERY_RUNS,
   MAX_EDIT_RUNS,
+  MAX_WICKET_RUNS,
   normalizeEditedDelivery,
   shouldCloseSheetAfterSave,
   stripDerivedDeliveryFields,
+  validateDeliveryRunCount,
 } from '../src/utils/scoringUi.ts';
 import type {
   DeliveryEvent,
@@ -170,30 +174,113 @@ describe('Phase 4B — Edit Ball normalization & derived field stripping (F4-B2,
     assert.equal(stripped.batRuns, 4);
   });
 
-  it('clamps Edit Ball run inputs to integers within [0, MAX_EDIT_RUNS]', () => {
+  it('uses a consistent backup-aligned 0..20 safety ceiling with no arbitrary 6-run cap', () => {
+    assert.equal(MAX_DELIVERY_RUNS, 20);
+    assert.equal(MAX_EDIT_RUNS, 20);
+    assert.equal(MAX_WICKET_RUNS, 20);
+
     assert.equal(clampEditRuns(-2), 0);
     assert.equal(clampEditRuns('3.9'), 3);
-    assert.equal(clampEditRuns(12), MAX_EDIT_RUNS);
+    assert.equal(clampEditRuns(7), 7);
+    assert.equal(clampEditRuns(12), 12);
+    assert.equal(clampEditRuns(99), MAX_EDIT_RUNS);
     assert.equal(clampEditRuns('abc'), 0);
     assert.equal(clampEditRuns(Number.NaN), 0);
   });
 
-  it('rejects non-integer, negative, out-of-range, and contradictory Edit Ball values', () => {
+  it('accepts valid multi-run deliveries above 6 (7, 8, 12, 20) across batRuns, extraRuns, and run-out runs', () => {
+    for (const runs of [7, 8, 12, 20]) {
+      assert.deepEqual(validateDeliveryRunCount(runs, 'Bat runs'), { ok: true, value: runs });
+
+      const batEdit = normalizeEditedDelivery(makeEvent(1, { batRuns: runs, extraRuns: 0 }));
+      assert.equal(batEdit.ok, true);
+      if (batEdit.ok) assert.equal(batEdit.event.batRuns, runs);
+
+      const byeEdit = normalizeEditedDelivery(
+        makeEvent(1, { extraType: 'bye', batRuns: 0, extraRuns: runs })
+      );
+      assert.equal(byeEdit.ok, true);
+      if (byeEdit.ok) assert.equal(byeEdit.event.extraRuns, runs);
+
+      const wideEdit = normalizeEditedDelivery(
+        makeEvent(1, { extraType: 'wide', batRuns: 0, extraRuns: runs })
+      );
+      assert.equal(wideEdit.ok, true);
+      if (wideEdit.ok) assert.equal(wideEdit.event.extraRuns, runs);
+
+      const nbBatEdit = normalizeEditedDelivery(
+        makeEvent(1, { extraType: 'no-ball', batRuns: runs, extraRuns: 0 })
+      );
+      assert.equal(nbBatEdit.ok, true);
+      if (nbBatEdit.ok) assert.equal(nbBatEdit.event.batRuns, runs);
+
+      const nbExtraEdit = normalizeEditedDelivery(
+        makeEvent(1, { extraType: 'no-ball', batRuns: 0, extraRuns: runs })
+      );
+      assert.equal(nbExtraEdit.ok, true);
+      if (nbExtraEdit.ok) assert.equal(nbExtraEdit.event.extraRuns, runs);
+
+      const runOut = buildWicketDeliveryPayload(
+        {
+          dismissalType: 'run-out',
+          dismissedId: 'p2',
+          fielderId: 'b2',
+          wicketRuns: runs,
+          wicketExtraType: '',
+          wicketCrossed: false,
+        },
+        { isFreeHit: true, strikerId: 'p1', nextBatterId: 'p3' }
+      );
+      assert.equal(runOut.ok, true);
+      if (runOut.ok) assert.equal(runOut.payload.batRuns, runs);
+    }
+
+    // Confirm engine computes multi-run deliveries (> 6) without truncation
+    const computed = computeInnings(
+      innMeta,
+      [makeEvent(1, { batRuns: 8 }), makeEvent(2, { extraType: 'bye', extraRuns: 7 })],
+      battingSide,
+      baseConfig
+    );
+    assert.equal(computed.totalRuns, 15);
+    assert.equal(computed.battingStats.find((b) => b.playerId === 'p1')?.runs, 8);
+    assert.equal(computed.extras.byes, 7);
+  });
+
+  it('rejects non-integer, negative, NaN, infinite, out-of-range (>20), and contradictory values consistently', () => {
+    const invalidNumericValues = [-1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, 21];
+
+    for (const val of invalidNumericValues) {
+      assert.equal(validateDeliveryRunCount(val, 'Bat runs').ok, false, `Expected failure for ${val}`);
+      assert.equal(normalizeEditedDelivery(makeEvent(1, { batRuns: val })).ok, false);
+      assert.equal(
+        normalizeEditedDelivery(makeEvent(1, { extraType: 'wide', extraRuns: val })).ok,
+        false
+      );
+      assert.equal(
+        buildWicketDeliveryPayload(
+          {
+            dismissalType: 'run-out',
+            dismissedId: 'p1',
+            fielderId: 'b2',
+            wicketRuns: val,
+            wicketExtraType: '',
+            wicketCrossed: false,
+          },
+          { isFreeHit: false, strikerId: 'p1' }
+        ).ok,
+        false
+      );
+    }
+
     const cases: Array<[string, Partial<DeliveryEvent>]> = [
-      ['decimal batRuns', { batRuns: 1.5 }],
-      ['negative batRuns', { batRuns: -1 }],
-      ['oversized batRuns', { batRuns: 7 }],
-      ['decimal extraRuns', { extraType: 'wide', extraRuns: 0.5 }],
-      ['negative extraRuns', { extraType: 'wide', extraRuns: -1 }],
-      ['oversized extraRuns', { extraType: 'bye', extraRuns: 7 }],
-      ['NaN batRuns', { batRuns: Number.NaN }],
       ['extraRuns on None', { extraType: undefined, extraRuns: 1 }],
       ['batRuns on wide', { extraType: 'wide', batRuns: 2, extraRuns: 0 }],
       ['batRuns on bye', { extraType: 'bye', batRuns: 1, extraRuns: 1 }],
       ['zero-run bye', { extraType: 'bye', batRuns: 0, extraRuns: 0 }],
       ['batRuns on leg-bye', { extraType: 'leg-bye', batRuns: 1, extraRuns: 1 }],
       ['zero-run leg-bye', { extraType: 'leg-bye', batRuns: 0, extraRuns: 0 }],
-      ['no-ball with both batRuns and extraRuns', { extraType: 'no-ball', batRuns: 4, extraRuns: 1 }],
+      ['no-ball with both batRuns and extraRuns', { extraType: 'no-ball', batRuns: 7, extraRuns: 1 }],
     ];
 
     for (const [label, patch] of cases) {
@@ -205,12 +292,14 @@ describe('Phase 4B — Edit Ball normalization & derived field stripping (F4-B2,
   it('accepts valid normal, wide, bye, leg-bye, and no-ball combinations and strips isFreeHit', () => {
     const validCases: Array<Partial<DeliveryEvent>> = [
       { extraType: undefined, batRuns: 4, extraRuns: 0 },
+      { extraType: undefined, batRuns: 8, extraRuns: 0 },
       { extraType: 'wide', batRuns: 0, extraRuns: 0 },
       { extraType: 'wide', batRuns: 0, extraRuns: 2 },
       { extraType: 'bye', batRuns: 0, extraRuns: 1 },
-      { extraType: 'leg-bye', batRuns: 0, extraRuns: 4 },
+      { extraType: 'leg-bye', batRuns: 0, extraRuns: 7 },
       { extraType: 'no-ball', batRuns: 0, extraRuns: 0 },
       { extraType: 'no-ball', batRuns: 4, extraRuns: 0 },
+      { extraType: 'no-ball', batRuns: 8, extraRuns: 0 },
       { extraType: 'no-ball', batRuns: 0, extraRuns: 2 },
     ];
 
