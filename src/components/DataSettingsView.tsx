@@ -1,5 +1,6 @@
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   CheckCircle2,
   Download,
   Moon,
@@ -12,9 +13,17 @@ import type { ThemeMode } from '../hooks/useTheme';
 import {
   clearAllData,
   exportBackupPayload,
+  getDatabaseErrorMessage,
+  previewBackupRestore,
   restoreBackupPayload,
   validateBackupPayload,
 } from '../db/database';
+import {
+  validateBackupFileSize,
+  type ConflictPolicy,
+  type RestoreMode,
+  type RestorePreviewSummary,
+} from '../utils/backup';
 import { loadSampleClubData } from '../db/seed';
 import { PWAInstallButton } from './PWAInstallButton';
 import { ConfirmModal } from './ConfirmModal';
@@ -25,6 +34,21 @@ interface DataSettingsViewProps {
   onToggleTheme: () => void;
 }
 
+const POLICY_DESCRIPTIONS: Record<ConflictPolicy, { label: string; help: string }> = {
+  newest: {
+    label: 'Newest',
+    help: 'Uses updatedAt to keep whichever record is newer. Ties keep your local record. Conflicting matches keep or replace their complete delivery stream.',
+  },
+  skip: {
+    label: 'Skip',
+    help: 'Adds only new records. Existing local players, teams, matches, and delivery streams remain untouched.',
+  },
+  overwrite: {
+    label: 'Overwrite',
+    help: 'Incoming backup records replace matching local records. Conflicting matches replace their complete delivery stream.',
+  },
+};
+
 export const DataSettingsView: React.FC<DataSettingsViewProps> = ({
   counts,
   theme,
@@ -32,9 +56,55 @@ export const DataSettingsView: React.FC<DataSettingsViewProps> = ({
 }) => {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [statusMessage, setStatusMessage] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
-  const [pendingRestore, setPendingRestore] = useState<BackupPayload | null>(null);
-  const [restoreMode, setRestoreMode] = useState<'merge' | 'replace'>('merge');
+  const [pendingRestore, setPendingRestore] = useState<{
+    payload: BackupPayload;
+    sourceSchemaVersion?: number;
+    migratedFrom?: number;
+  } | null>(null);
+  const [restoreMode, setRestoreMode] = useState<RestoreMode>('merge');
+  const [conflictPolicy, setConflictPolicy] = useState<ConflictPolicy>('newest');
+  const [restorePreview, setRestorePreview] = useState<RestorePreviewSummary | null>(null);
+  const [previewError, setPreviewError] = useState<string | null>(null);
+  const [previewLoading, setPreviewLoading] = useState(false);
+  const [isRestoring, setIsRestoring] = useState(false);
   const [clearConfirmOpen, setClearConfirmOpen] = useState(false);
+
+  useEffect(() => {
+    if (!pendingRestore) {
+      setRestorePreview(null);
+      setPreviewError(null);
+      setPreviewLoading(false);
+      return;
+    }
+
+    let cancelled = false;
+    setPreviewLoading(true);
+    setPreviewError(null);
+
+    previewBackupRestore(pendingRestore.payload, restoreMode, conflictPolicy)
+      .then((res) => {
+        if (cancelled) return;
+        if (!res.valid || !res.preview) {
+          setRestorePreview(null);
+          setPreviewError(res.error || 'Backup cannot be restored in this mode.');
+        } else {
+          setRestorePreview(res.preview);
+          setPreviewError(null);
+        }
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        setRestorePreview(null);
+        setPreviewError(getDatabaseErrorMessage(err, 'Could not analyze backup conflicts.'));
+      })
+      .finally(() => {
+        if (!cancelled) setPreviewLoading(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [pendingRestore, restoreMode, conflictPolicy]);
 
   const handleExport = async () => {
     try {
@@ -59,39 +129,87 @@ export const DataSettingsView: React.FC<DataSettingsViewProps> = ({
     const file = e.target.files?.[0];
     e.target.value = '';
     if (!file) return;
+
+    const sizeCheck = validateBackupFileSize(file.size);
+    if (!sizeCheck.valid) {
+      setPendingRestore(null);
+      setStatusMessage({ type: 'err', text: sizeCheck.error || 'Backup file is too large.' });
+      return;
+    }
+
     try {
       const text = await file.text();
-      const parsed = JSON.parse(text);
+      const parsed: unknown = JSON.parse(text);
       const validation = validateBackupPayload(parsed);
       if (!validation.valid || !validation.payload) {
+        setPendingRestore(null);
         setStatusMessage({ type: 'err', text: validation.error || 'Invalid backup file.' });
         return;
       }
-      setPendingRestore(validation.payload);
+      // Always reset restore mode & conflict policy for every newly selected file
+      setRestoreMode('merge');
+      setConflictPolicy('newest');
+      setPendingRestore({
+        payload: validation.payload,
+        sourceSchemaVersion: validation.sourceSchemaVersion,
+        migratedFrom: validation.migratedFrom,
+      });
       setStatusMessage(null);
     } catch {
+      setPendingRestore(null);
       setStatusMessage({ type: 'err', text: 'Could not read JSON file. Please check the file format.' });
     }
   };
 
   const handleConfirmRestore = async () => {
-    if (!pendingRestore) return;
+    if (!pendingRestore || isRestoring || previewLoading || previewError) return;
+    setIsRestoring(true);
     try {
-      await restoreBackupPayload(pendingRestore, restoreMode);
-      setStatusMessage({
-        type: 'ok',
-        text: `Restored ${pendingRestore.matches.length} matches, ${pendingRestore.teams.length} teams, and ${pendingRestore.players.length} players.`,
-      });
-    } catch {
-      setStatusMessage({ type: 'err', text: 'Restore failed. Local database unchanged.' });
-    } finally {
+      const summary = await restoreBackupPayload(
+        pendingRestore.payload,
+        restoreMode,
+        conflictPolicy
+      );
+      if (restoreMode === 'replace') {
+        setStatusMessage({
+          type: 'ok',
+          text: `Replaced local data with ${summary.matchesToWrite} matches, ${summary.teamsToWrite} teams, ${summary.playersToWrite} players, and ${summary.deliveriesToWrite} ball events.`,
+        });
+      } else {
+        setStatusMessage({
+          type: 'ok',
+          text: `Merged backup (${POLICY_DESCRIPTIONS[conflictPolicy].label} policy): wrote ${summary.matchesToWrite} matches, ${summary.teamsToWrite} teams, ${summary.playersToWrite} players, and ${summary.deliveriesToWrite} ball events; kept ${summary.matchesSkipped} matches and ${summary.playersSkipped} players unchanged.`,
+        });
+      }
       setPendingRestore(null);
+    } catch (err) {
+      const msg =
+        err instanceof Error && err.message
+          ? getDatabaseErrorMessage(err, `${err.message} Local database unchanged.`)
+          : getDatabaseErrorMessage(err, 'Restore failed. Local database unchanged.');
+      setStatusMessage({ type: 'err', text: msg });
+      setPendingRestore(null);
+    } finally {
+      setIsRestoring(false);
     }
   };
 
   const handleLoadSample = async () => {
-    await loadSampleClubData();
-    setStatusMessage({ type: 'ok', text: 'Sample teams and match added (skipped if players already exist).' });
+    try {
+      const result = await loadSampleClubData();
+      setStatusMessage({
+        type: 'ok',
+        text:
+          result.playersAdded === 0 && result.teamsAdded === 0 && result.matchesAdded === 0
+            ? 'Sample records already exist locally; nothing was overwritten.'
+            : `Sample data added: ${result.playersAdded} players, ${result.teamsAdded} teams, ${result.matchesAdded} match (existing records preserved).`,
+      });
+    } catch (err) {
+      setStatusMessage({
+        type: 'err',
+        text: getDatabaseErrorMessage(err, 'Could not load sample data.'),
+      });
+    }
   };
 
   const handleClearAll = async () => {
@@ -249,22 +367,26 @@ export const DataSettingsView: React.FC<DataSettingsViewProps> = ({
       {pendingRestore && (
         <div
           className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/55 backdrop-blur-xs p-0 sm:p-4"
-          onClick={() => setPendingRestore(null)}
+          onClick={() => !isRestoring && setPendingRestore(null)}
         >
           <div
             onClick={(e) => e.stopPropagation()}
-            className="w-full sm:max-w-md rounded-t-3xl sm:rounded-2xl bg-white dark:bg-[#131B17] border border-[#DFE4E1] dark:border-[#23302A] p-6 pb-8 sm:pb-6 space-y-4"
+            className="w-full sm:max-w-lg rounded-t-3xl sm:rounded-2xl bg-white dark:bg-[#131B17] border border-[#DFE4E1] dark:border-[#23302A] p-6 pb-8 sm:pb-6 space-y-4 max-h-[90vh] overflow-y-auto"
           >
-            <h3 className="font-display text-2xl font-bold">Restore Backup</h3>
-            <p className="text-xs text-[#526059] dark:text-[#8FA098]">
-              Exported {pendingRestore.exportedAt.slice(0, 10)} · {pendingRestore.matches.length} matches · {pendingRestore.teams.length} teams · {pendingRestore.players.length} players · {pendingRestore.deliveries.length} ball events
-            </p>
+            <div>
+              <h3 className="font-display text-2xl font-bold">Restore Backup</h3>
+              <p className="text-xs text-[#526059] dark:text-[#8FA098] mt-1">
+                Exported {pendingRestore.payload.exportedAt.slice(0, 10)} · Schema v{pendingRestore.sourceSchemaVersion ?? pendingRestore.payload.schemaVersion}
+                {pendingRestore.migratedFrom ? ` (migrated v${pendingRestore.migratedFrom} → v${pendingRestore.payload.schemaVersion})` : ''}
+              </p>
+            </div>
 
             <div className="grid grid-cols-2 gap-2">
               <button
                 type="button"
+                disabled={isRestoring}
                 onClick={() => setRestoreMode('merge')}
-                className={`min-h-[44px] rounded-xl text-xs font-semibold border ${
+                className={`min-h-[44px] rounded-xl text-xs font-semibold border disabled:opacity-60 ${
                   restoreMode === 'merge'
                     ? 'bg-[#0E6B47] dark:bg-[#22A06B] text-white border-[#0E6B47]'
                     : 'border-[#DFE4E1] dark:border-[#23302A]'
@@ -274,8 +396,9 @@ export const DataSettingsView: React.FC<DataSettingsViewProps> = ({
               </button>
               <button
                 type="button"
+                disabled={isRestoring}
                 onClick={() => setRestoreMode('replace')}
-                className={`min-h-[44px] rounded-xl text-xs font-semibold border ${
+                className={`min-h-[44px] rounded-xl text-xs font-semibold border disabled:opacity-60 ${
                   restoreMode === 'replace'
                     ? 'bg-[#C02E2E] text-white border-[#C02E2E]'
                     : 'border-[#DFE4E1] dark:border-[#23302A]'
@@ -285,20 +408,117 @@ export const DataSettingsView: React.FC<DataSettingsViewProps> = ({
               </button>
             </div>
 
+            {restoreMode === 'merge' && (
+              <div className="space-y-2">
+                <div className="text-xs font-semibold text-[#111815] dark:text-[#F1F5F3]">
+                  Conflict policy
+                </div>
+                <div className="grid grid-cols-3 gap-2">
+                  {(['newest', 'skip', 'overwrite'] as ConflictPolicy[]).map((policy) => (
+                    <button
+                      key={policy}
+                      type="button"
+                      disabled={isRestoring}
+                      onClick={() => setConflictPolicy(policy)}
+                      className={`min-h-[40px] rounded-xl text-xs font-semibold border disabled:opacity-60 ${
+                        conflictPolicy === policy
+                          ? 'bg-[#0E6B47]/12 dark:bg-[#22A06B]/20 text-[#0E6B47] dark:text-[#22A06B] border-[#0E6B47] dark:border-[#22A06B]'
+                          : 'border-[#DFE4E1] dark:border-[#23302A]'
+                      }`}
+                    >
+                      {POLICY_DESCRIPTIONS[policy].label}
+                    </button>
+                  ))}
+                </div>
+                <p className="text-xs text-[#526059] dark:text-[#8FA098] leading-relaxed">
+                  {POLICY_DESCRIPTIONS[conflictPolicy].help}
+                </p>
+              </div>
+            )}
+
+            {previewLoading && (
+              <div className="rounded-xl bg-[#F4F6F5] dark:bg-[#0B110E] p-3 text-xs text-[#526059] dark:text-[#8FA098]">
+                Checking local records for conflicts...
+              </div>
+            )}
+
+            {previewError && (
+              <div
+                role="alert"
+                className="rounded-xl bg-[#C02E2E]/12 text-[#C02E2E] dark:text-[#EF5350] p-3 text-xs font-medium flex items-start gap-2"
+              >
+                <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                <span>{previewError}</span>
+              </div>
+            )}
+
+            {!previewLoading && !previewError && restorePreview && (
+              <div className="rounded-xl bg-[#F4F6F5] dark:bg-[#0B110E] p-3.5 space-y-2">
+                <div className="text-xs font-semibold text-[#111815] dark:text-[#F1F5F3]">
+                  {restoreMode === 'replace' ? 'Replace preview' : 'Merge preview'}
+                </div>
+                <div className="grid grid-cols-2 gap-2 text-xs">
+                  {[
+                    {
+                      label: 'Matches',
+                      newCount: restorePreview.newMatches,
+                      conflicts: restorePreview.conflictingMatches,
+                    },
+                    {
+                      label: 'Ball events',
+                      newCount: restorePreview.newDeliveries,
+                      conflicts: restorePreview.conflictingDeliveries,
+                    },
+                    {
+                      label: 'Teams',
+                      newCount: restorePreview.newTeams,
+                      conflicts: restorePreview.conflictingTeams,
+                    },
+                    {
+                      label: 'Players',
+                      newCount: restorePreview.newPlayers,
+                      conflicts: restorePreview.conflictingPlayers,
+                    },
+                  ].map((item) => (
+                    <div
+                      key={item.label}
+                      className="rounded-lg bg-white dark:bg-[#131B17] border border-[#DFE4E1] dark:border-[#23302A] px-2.5 py-2"
+                    >
+                      <div className="font-semibold">{item.label}</div>
+                      <div className="text-[#526059] dark:text-[#8FA098] mt-0.5">
+                        {restoreMode === 'replace'
+                          ? `${item.newCount} incoming`
+                          : `${item.newCount} new · ${item.conflicts} conflict${item.conflicts === 1 ? '' : 's'}`}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+                {restoreMode === 'merge' && restorePreview.conflictingMatches > 0 && (
+                  <p className="text-xs text-[#526059] dark:text-[#8FA098]">
+                    Conflicting matches use complete delivery streams: {restorePreview.matchChoices.incoming} incoming, {restorePreview.matchChoices.local} kept local.
+                  </p>
+                )}
+              </div>
+            )}
+
             <div className="flex gap-2.5 pt-2">
               <button
                 type="button"
+                disabled={isRestoring}
                 onClick={() => setPendingRestore(null)}
-                className="flex-1 min-h-[44px] rounded-xl border border-[#DFE4E1] dark:border-[#23302A] text-sm font-medium"
+                className="flex-1 min-h-[44px] rounded-xl border border-[#DFE4E1] dark:border-[#23302A] text-sm font-medium disabled:opacity-60"
               >
                 Cancel
               </button>
               <button
                 type="button"
+                disabled={isRestoring || previewLoading || Boolean(previewError)}
                 onClick={handleConfirmRestore}
-                className="flex-1 min-h-[44px] rounded-xl bg-[#0E6B47] dark:bg-[#22A06B] text-white text-sm font-semibold"
+                className={`flex-1 min-h-[44px] rounded-xl text-white text-sm font-semibold disabled:opacity-50 ${
+                  restoreMode === 'replace' ? 'bg-[#C02E2E]' : 'bg-[#0E6B47] dark:bg-[#22A06B]'
+                }`}
               >
-                Restore Now
+                {isRestoring ? 'Restoring...' : 'Restore Now'}
               </button>
             </div>
           </div>

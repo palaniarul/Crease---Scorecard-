@@ -1,8 +1,17 @@
 import Dexie, { type Table } from 'dexie';
 import type { BackupPayload, DeliveryEvent, Match, Player, Team } from '../types/cricket';
 import { computeInnings, computeMatchResult, getMatchSidesForInnings } from '../engine/scoring';
+import {
+  buildRestorePlan,
+  LATEST_BACKUP_SCHEMA_VERSION,
+  validateAndNormalizeBackup,
+  type BackupValidationResult,
+  type ConflictPolicy,
+  type RestoreMode,
+  type RestorePreviewSummary,
+} from '../utils/backup';
 
-export const CURRENT_BACKUP_SCHEMA_VERSION = 2;
+export const CURRENT_BACKUP_SCHEMA_VERSION = LATEST_BACKUP_SCHEMA_VERSION;
 
 export interface AppSetting {
   key: string;
@@ -146,7 +155,10 @@ export async function getNextMatchDeliverySequence(matchId: string): Promise<num
   return maxSeq + 1;
 }
 
-export async function refreshMatchSummary(matchId: string): Promise<Match | undefined> {
+export async function refreshMatchSummary(
+  matchId: string,
+  options?: { preserveUpdatedAt?: boolean }
+): Promise<Match | undefined> {
   const match = await db.matches.get(matchId);
   if (!match) return undefined;
 
@@ -212,7 +224,7 @@ export async function refreshMatchSummary(matchId: string): Promise<Match | unde
     status,
     result,
     summary,
-    updatedAt: Date.now(),
+    updatedAt: options?.preserveUpdatedAt ? match.updatedAt : Date.now(),
   };
 
   await db.matches.put(updated);
@@ -238,49 +250,69 @@ export async function exportBackupPayload(): Promise<BackupPayload> {
   };
 }
 
-export function validateBackupPayload(raw: unknown): {
-  valid: boolean;
-  error?: string;
-  payload?: BackupPayload;
-} {
-  if (!raw || typeof raw !== 'object') {
-    return { valid: false, error: 'Backup file must be a valid JSON object.' };
+export function validateBackupPayload(raw: unknown): BackupValidationResult {
+  return validateAndNormalizeBackup(raw);
+}
+
+export async function previewBackupRestore(
+  payload: BackupPayload,
+  mode: RestoreMode,
+  policy: ConflictPolicy = 'newest'
+): Promise<{ valid: boolean; error?: string; preview?: RestorePreviewSummary }> {
+  const validation = validateAndNormalizeBackup(payload);
+  if (!validation.valid || !validation.payload) {
+    return { valid: false, error: validation.error || 'Invalid backup payload.' };
   }
-  const obj = raw as Partial<BackupPayload>;
-  if (obj.app !== 'crease-cricket-scorecard') {
-    return { valid: false, error: 'This JSON file is not a Crease Cricket Scorecard backup.' };
-  }
-  if (!Array.isArray(obj.players) || !Array.isArray(obj.teams) || !Array.isArray(obj.matches) || !Array.isArray(obj.deliveries)) {
-    return { valid: false, error: 'Backup is missing required collections (players, teams, matches, deliveries).' };
-  }
-  for (const p of obj.players) {
-    if (!p || typeof p.id !== 'string' || typeof p.name !== 'string') {
-      return { valid: false, error: 'Backup contains an invalid player record.' };
+
+  return await db.transaction('r', [db.players, db.teams, db.matches, db.deliveries], async () => {
+    const [players, teams, matches, deliveries] = await Promise.all([
+      db.players.toArray(),
+      db.teams.toArray(),
+      db.matches.toArray(),
+      db.deliveries.toArray(),
+    ]);
+    const plan = buildRestorePlan(
+      validation.payload!,
+      { players, teams, matches, deliveries },
+      mode,
+      policy
+    );
+    if (!plan.valid) {
+      return { valid: false, error: plan.error };
     }
-  }
-  for (const t of obj.teams) {
-    if (!t || typeof t.id !== 'string' || typeof t.name !== 'string') {
-      return { valid: false, error: 'Backup contains an invalid team record.' };
-    }
-  }
-  for (const m of obj.matches) {
-    if (!m || typeof m.id !== 'string' || !m.config || !m.sideA || !m.sideB || !m.inningsMeta?.[1]) {
-      return { valid: false, error: 'Backup contains an invalid match record.' };
-    }
-  }
-  for (const d of obj.deliveries) {
-    if (!d || typeof d.id !== 'string' || typeof d.matchId !== 'string' || typeof d.sequence !== 'number') {
-      return { valid: false, error: 'Backup contains an invalid delivery event.' };
-    }
-  }
-  return { valid: true, payload: obj as BackupPayload };
+    return { valid: true, preview: plan.preview };
+  });
 }
 
 export async function restoreBackupPayload(
   payload: BackupPayload,
-  mode: 'replace' | 'merge'
-): Promise<void> {
-  await db.transaction('rw', [db.players, db.teams, db.matches, db.deliveries], async () => {
+  mode: RestoreMode,
+  policy: ConflictPolicy = 'newest'
+): Promise<RestorePreviewSummary> {
+  const validation = validateAndNormalizeBackup(payload);
+  if (!validation.valid || !validation.payload) {
+    throw new Error(validation.error || 'Invalid backup payload.');
+  }
+  const normalized = validation.payload;
+
+  return await db.transaction('rw', [db.players, db.teams, db.matches, db.deliveries], async () => {
+    const [players, teams, matches, deliveries] = await Promise.all([
+      db.players.toArray(),
+      db.teams.toArray(),
+      db.matches.toArray(),
+      db.deliveries.toArray(),
+    ]);
+
+    const plan = buildRestorePlan(
+      normalized,
+      { players, teams, matches, deliveries },
+      mode,
+      policy
+    );
+    if (!plan.valid) {
+      throw new Error(plan.error || 'Backup restore failed referential integrity checks.');
+    }
+
     if (mode === 'replace') {
       await Promise.all([
         db.players.clear(),
@@ -288,11 +320,28 @@ export async function restoreBackupPayload(
         db.matches.clear(),
         db.deliveries.clear(),
       ]);
+    } else if (plan.matchIdsToDeleteDeliveries.length > 0) {
+      await db.deliveries.where('matchId').anyOf(plan.matchIdsToDeleteDeliveries).delete();
     }
-    await db.players.bulkPut(payload.players);
-    await db.teams.bulkPut(payload.teams);
-    await db.matches.bulkPut(payload.matches);
-    await db.deliveries.bulkPut(payload.deliveries);
+
+    if (plan.playersToPut.length > 0) {
+      await db.players.bulkPut(plan.playersToPut);
+    }
+    if (plan.teamsToPut.length > 0) {
+      await db.teams.bulkPut(plan.teamsToPut);
+    }
+    if (plan.matchesToPut.length > 0) {
+      await db.matches.bulkPut(plan.matchesToPut);
+    }
+    if (plan.deliveriesToPut.length > 0) {
+      await db.deliveries.bulkPut(plan.deliveriesToPut);
+    }
+
+    for (const matchId of plan.matchIdsToRefresh) {
+      await refreshMatchSummary(matchId, { preserveUpdatedAt: true });
+    }
+
+    return plan.preview;
   });
 }
 

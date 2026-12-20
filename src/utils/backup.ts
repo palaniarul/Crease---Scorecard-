@@ -1,0 +1,1179 @@
+import type {
+  BackupPayload,
+  BattingStyle,
+  BowlingStyle,
+  DeliveryEvent,
+  DismissalType,
+  ExtraType,
+  InningsStateMeta,
+  Match,
+  MatchConfig,
+  MatchMode,
+  MatchResult,
+  MatchSide,
+  MatchStatus,
+  Player,
+  PlayerRole,
+  Team,
+  TossDecision,
+  WicketInfo,
+} from '../types/cricket';
+
+export const BACKUP_APP_ID = 'crease-cricket-scorecard';
+export const SUPPORTED_BACKUP_SCHEMA_VERSIONS = [1, 2] as const;
+export const LATEST_BACKUP_SCHEMA_VERSION = 2;
+export const MAX_BACKUP_FILE_BYTES = 20 * 1024 * 1024; // 20 MB
+
+export type ConflictPolicy = 'skip' | 'newest' | 'overwrite';
+export type RestoreMode = 'merge' | 'replace';
+
+export interface BackupValidationResult {
+  valid: boolean;
+  error?: string;
+  payload?: BackupPayload;
+  sourceSchemaVersion?: number;
+  migratedFrom?: number;
+}
+
+export interface ExistingDatabaseSnapshot {
+  players: Player[];
+  teams: Team[];
+  matches: Match[];
+  deliveries: DeliveryEvent[];
+}
+
+export interface RestorePreviewSummary {
+  newPlayers: number;
+  conflictingPlayers: number;
+  playersToWrite: number;
+  playersSkipped: number;
+  newTeams: number;
+  conflictingTeams: number;
+  teamsToWrite: number;
+  teamsSkipped: number;
+  newMatches: number;
+  conflictingMatches: number;
+  matchesToWrite: number;
+  matchesSkipped: number;
+  matchChoices: {
+    incoming: number;
+    local: number;
+  };
+  newDeliveries: number;
+  conflictingDeliveries: number;
+  deliveriesToWrite: number;
+  deliveriesSkipped: number;
+  totalIncoming: {
+    players: number;
+    teams: number;
+    matches: number;
+    deliveries: number;
+  };
+}
+
+export interface ResolvedRestorePlan {
+  valid: boolean;
+  error?: string;
+  playersToPut: Player[];
+  teamsToPut: Team[];
+  matchesToPut: Match[];
+  deliveriesToPut: DeliveryEvent[];
+  matchIdsToDeleteDeliveries: string[];
+  matchIdsToRefresh: string[];
+  preview: RestorePreviewSummary;
+}
+
+const PLAYER_ROLES = new Set<PlayerRole>(['batter', 'bowler', 'all-rounder', 'wicket-keeper']);
+const BATTING_STYLES = new Set<BattingStyle>(['right-hand', 'left-hand']);
+const BOWLING_STYLES = new Set<BowlingStyle>([
+  'right-arm-fast',
+  'right-arm-medium',
+  'right-arm-off-spin',
+  'right-arm-leg-spin',
+  'left-arm-fast',
+  'left-arm-medium',
+  'left-arm-orthodox',
+  'left-arm-chinaman',
+  'none',
+]);
+const MATCH_MODES = new Set<MatchMode>(['team', 'casual']);
+const MATCH_STATUSES = new Set<MatchStatus>(['live', 'innings-break', 'completed', 'abandoned']);
+const TOSS_DECISIONS = new Set<TossDecision>(['bat', 'bowl']);
+const EXTRA_TYPES = new Set<ExtraType>(['wide', 'no-ball', 'bye', 'leg-bye']);
+const DISMISSAL_TYPES = new Set<DismissalType>([
+  'bowled',
+  'caught',
+  'caught-and-bowled',
+  'lbw',
+  'run-out',
+  'stumped',
+  'hit-wicket',
+  'retired-hurt',
+  'retired-out',
+  'timed-out',
+  'obstructing-field',
+]);
+const MATCH_RESULT_TYPES = new Set<MatchResult['type']>([
+  'runs',
+  'wickets',
+  'tie',
+  'no-result',
+  'abandoned',
+]);
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+function hasOwn(obj: Record<string, unknown>, key: string): boolean {
+  return Object.prototype.hasOwnProperty.call(obj, key);
+}
+
+function readOwn(obj: Record<string, unknown>, key: string): unknown {
+  return hasOwn(obj, key) ? obj[key] : undefined;
+}
+
+function isFiniteNonNegInt(value: unknown, max: number): value is number {
+  return typeof value === 'number' && Number.isFinite(value) && Number.isInteger(value) && value >= 0 && value <= max;
+}
+
+function isFiniteIntInRange(value: unknown, min: number, max: number): value is number {
+  return typeof value === 'number' && Number.isFinite(value) && Number.isInteger(value) && value >= min && value <= max;
+}
+
+function isFiniteTimestamp(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0;
+}
+
+function readNonEmptyString(obj: Record<string, unknown>, key: string): string | null {
+  const value = readOwn(obj, key);
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+function readString(obj: Record<string, unknown>, key: string): string | null {
+  const value = readOwn(obj, key);
+  return typeof value === 'string' ? value : null;
+}
+
+function readOptionalString(obj: Record<string, unknown>, key: string): { ok: true; value?: string } | { ok: false } {
+  const value = readOwn(obj, key);
+  if (value === undefined || value === null) return { ok: true };
+  if (typeof value !== 'string') return { ok: false };
+  return { ok: true, value };
+}
+
+function readOptionalBoolean(obj: Record<string, unknown>, key: string): { ok: true; value?: boolean } | { ok: false } {
+  const value = readOwn(obj, key);
+  if (value === undefined || value === null) return { ok: true };
+  if (typeof value !== 'boolean') return { ok: false };
+  return { ok: true, value };
+}
+
+function readPlayerIds(value: unknown): string[] | null {
+  if (!Array.isArray(value)) return null;
+  const ids: string[] = [];
+  for (const item of value) {
+    if (typeof item !== 'string' || item.trim().length === 0) {
+      return null;
+    }
+    ids.push(item.trim());
+  }
+  return ids;
+}
+
+export function validateBackupFileSize(byteSize: number): { valid: boolean; error?: string } {
+  if (!Number.isFinite(byteSize) || byteSize < 0) {
+    return { valid: false, error: 'Backup file size could not be verified.' };
+  }
+  if (byteSize > MAX_BACKUP_FILE_BYTES) {
+    return { valid: false, error: 'Backup file exceeds the 20 MB size limit.' };
+  }
+  return { valid: true };
+}
+
+function validatePlayer(raw: unknown, index: number, isV1: boolean, now: number): { ok: true; value: Player } | { ok: false; error: string } {
+  if (!isPlainObject(raw)) {
+    return { ok: false, error: `Player record at index ${index} must be an object.` };
+  }
+  const id = readNonEmptyString(raw, 'id');
+  const name = readNonEmptyString(raw, 'name');
+  if (!id || !name) {
+    return { ok: false, error: `Player record at index ${index} is missing a valid id or name.` };
+  }
+
+  const rawShortName = readOwn(raw, 'shortName');
+  let shortName = name;
+  if (rawShortName !== undefined && rawShortName !== null) {
+    if (typeof rawShortName !== 'string') {
+      return { ok: false, error: `Player "${name}" has an invalid shortName.` };
+    }
+    shortName = rawShortName.trim() || name;
+  }
+
+  const role = readOwn(raw, 'role');
+  if (typeof role !== 'string' || !PLAYER_ROLES.has(role as PlayerRole)) {
+    return { ok: false, error: `Player "${name}" has an unsupported role.` };
+  }
+
+  const battingStyle = readOwn(raw, 'battingStyle');
+  if (typeof battingStyle !== 'string' || !BATTING_STYLES.has(battingStyle as BattingStyle)) {
+    return { ok: false, error: `Player "${name}" has an unsupported battingStyle.` };
+  }
+
+  const bowlingStyle = readOwn(raw, 'bowlingStyle');
+  if (typeof bowlingStyle !== 'string' || !BOWLING_STYLES.has(bowlingStyle as BowlingStyle)) {
+    return { ok: false, error: `Player "${name}" has an unsupported bowlingStyle.` };
+  }
+
+  const rawJersey = readOwn(raw, 'jerseyNumber');
+  let jerseyNumber: number | undefined;
+  if (rawJersey !== undefined && rawJersey !== null) {
+    if (!isFiniteIntInRange(rawJersey, 0, 999)) {
+      return { ok: false, error: `Player "${name}" has an invalid jerseyNumber.` };
+    }
+    jerseyNumber = rawJersey;
+  }
+
+  const rawCreatedAt = readOwn(raw, 'createdAt');
+  let createdAt: number;
+  if (rawCreatedAt === undefined && isV1) {
+    createdAt = now;
+  } else if (isFiniteTimestamp(rawCreatedAt)) {
+    createdAt = rawCreatedAt;
+  } else {
+    return { ok: false, error: `Player "${name}" has an invalid createdAt timestamp.` };
+  }
+
+  const rawUpdatedAt = readOwn(raw, 'updatedAt');
+  let updatedAt: number;
+  if ((rawUpdatedAt === undefined || rawUpdatedAt === null) && isV1) {
+    updatedAt = createdAt || now;
+  } else if (isFiniteTimestamp(rawUpdatedAt)) {
+    updatedAt = rawUpdatedAt;
+  } else {
+    return { ok: false, error: `Player "${name}" has an invalid updatedAt timestamp.` };
+  }
+
+  const clean: Player = {
+    id,
+    name,
+    shortName,
+    role: role as PlayerRole,
+    battingStyle: battingStyle as BattingStyle,
+    bowlingStyle: bowlingStyle as BowlingStyle,
+    createdAt,
+    updatedAt,
+  };
+  if (jerseyNumber !== undefined) clean.jerseyNumber = jerseyNumber;
+  return { ok: true, value: clean };
+}
+
+function validateTeam(raw: unknown, index: number, isV1: boolean, now: number): { ok: true; value: Team } | { ok: false; error: string } {
+  if (!isPlainObject(raw)) {
+    return { ok: false, error: `Team record at index ${index} must be an object.` };
+  }
+  const id = readNonEmptyString(raw, 'id');
+  const name = readNonEmptyString(raw, 'name');
+  if (!id || !name) {
+    return { ok: false, error: `Team record at index ${index} is missing a valid id or name.` };
+  }
+
+  const shortCode = readNonEmptyString(raw, 'shortCode');
+  if (!shortCode) {
+    return { ok: false, error: `Team "${name}" is missing a valid shortCode.` };
+  }
+
+  const accentColor = readString(raw, 'accentColor');
+  if (!accentColor || !accentColor.trim()) {
+    return { ok: false, error: `Team "${name}" is missing a valid accentColor.` };
+  }
+
+  const playerIds = readPlayerIds(readOwn(raw, 'playerIds'));
+  if (!playerIds) {
+    return { ok: false, error: `Team "${name}" has an invalid playerIds array.` };
+  }
+
+  const rawCreatedAt = readOwn(raw, 'createdAt');
+  let createdAt: number;
+  if (rawCreatedAt === undefined && isV1) {
+    createdAt = now;
+  } else if (isFiniteTimestamp(rawCreatedAt)) {
+    createdAt = rawCreatedAt;
+  } else {
+    return { ok: false, error: `Team "${name}" has an invalid createdAt timestamp.` };
+  }
+
+  const rawUpdatedAt = readOwn(raw, 'updatedAt');
+  let updatedAt: number;
+  if ((rawUpdatedAt === undefined || rawUpdatedAt === null) && isV1) {
+    updatedAt = createdAt || now;
+  } else if (isFiniteTimestamp(rawUpdatedAt)) {
+    updatedAt = rawUpdatedAt;
+  } else {
+    return { ok: false, error: `Team "${name}" has an invalid updatedAt timestamp.` };
+  }
+
+  return {
+    ok: true,
+    value: {
+      id,
+      name,
+      shortCode,
+      accentColor: accentColor.trim(),
+      playerIds,
+      createdAt,
+      updatedAt,
+    },
+  };
+}
+
+function validateMatchConfig(raw: unknown, matchId: string): { ok: true; value: MatchConfig } | { ok: false; error: string } {
+  if (!isPlainObject(raw)) {
+    return { ok: false, error: `Match "${matchId}" has an invalid config object.` };
+  }
+
+  const mode = readOwn(raw, 'mode');
+  if (typeof mode !== 'string' || !MATCH_MODES.has(mode as MatchMode)) {
+    return { ok: false, error: `Match "${matchId}" has an unsupported config.mode.` };
+  }
+
+  const oversPerInnings = readOwn(raw, 'oversPerInnings');
+  if (!isFiniteIntInRange(oversPerInnings, 1, 999)) {
+    return { ok: false, error: `Match "${matchId}" has an invalid config.oversPerInnings.` };
+  }
+
+  const ballsPerOver = readOwn(raw, 'ballsPerOver');
+  if (!isFiniteIntInRange(ballsPerOver, 1, 20)) {
+    return { ok: false, error: `Match "${matchId}" has an invalid config.ballsPerOver.` };
+  }
+
+  const playersPerSide = readOwn(raw, 'playersPerSide');
+  if (!isFiniteIntInRange(playersPerSide, 2, 30)) {
+    return { ok: false, error: `Match "${matchId}" has an invalid config.playersPerSide.` };
+  }
+
+  const lastManBatting = readOwn(raw, 'lastManBatting');
+  if (typeof lastManBatting !== 'boolean') {
+    return { ok: false, error: `Match "${matchId}" has an invalid config.lastManBatting.` };
+  }
+
+  const widePenalty = readOwn(raw, 'widePenalty');
+  if (!isFiniteIntInRange(widePenalty, 0, 20)) {
+    return { ok: false, error: `Match "${matchId}" has an invalid config.widePenalty.` };
+  }
+
+  const noBallPenalty = readOwn(raw, 'noBallPenalty');
+  if (!isFiniteIntInRange(noBallPenalty, 0, 20)) {
+    return { ok: false, error: `Match "${matchId}" has an invalid config.noBallPenalty.` };
+  }
+
+  const reballWides = readOwn(raw, 'reballWides');
+  if (typeof reballWides !== 'boolean') {
+    return { ok: false, error: `Match "${matchId}" has an invalid config.reballWides.` };
+  }
+
+  const reballNoBalls = readOwn(raw, 'reballNoBalls');
+  if (typeof reballNoBalls !== 'boolean') {
+    return { ok: false, error: `Match "${matchId}" has an invalid config.reballNoBalls.` };
+  }
+
+  const freeHitOnNoBall = readOwn(raw, 'freeHitOnNoBall');
+  if (typeof freeHitOnNoBall !== 'boolean') {
+    return { ok: false, error: `Match "${matchId}" has an invalid config.freeHitOnNoBall.` };
+  }
+
+  const rawMaxOvers = readOwn(raw, 'maxOversPerBowler');
+  let maxOversPerBowler: number | undefined;
+  if (rawMaxOvers !== undefined && rawMaxOvers !== null) {
+    if (!isFiniteIntInRange(rawMaxOvers, 1, oversPerInnings)) {
+      return { ok: false, error: `Match "${matchId}" has an invalid config.maxOversPerBowler.` };
+    }
+    maxOversPerBowler = rawMaxOvers;
+  }
+
+  const clean: MatchConfig = {
+    mode: mode as MatchMode,
+    oversPerInnings,
+    ballsPerOver,
+    playersPerSide,
+    lastManBatting,
+    widePenalty,
+    noBallPenalty,
+    reballWides,
+    reballNoBalls,
+    freeHitOnNoBall,
+  };
+  if (maxOversPerBowler !== undefined) clean.maxOversPerBowler = maxOversPerBowler;
+  return { ok: true, value: clean };
+}
+
+function validateMatchSide(raw: unknown, label: string, matchId: string): { ok: true; value: MatchSide } | { ok: false; error: string } {
+  if (!isPlainObject(raw)) {
+    return { ok: false, error: `Match "${matchId}" has an invalid ${label} object.` };
+  }
+  const id = readNonEmptyString(raw, 'id');
+  const name = readNonEmptyString(raw, 'name');
+  const shortCode = readNonEmptyString(raw, 'shortCode');
+  const accentColor = readString(raw, 'accentColor');
+  const playerIds = readPlayerIds(readOwn(raw, 'playerIds'));
+
+  if (!id || !name || !shortCode || !accentColor || !accentColor.trim() || !playerIds) {
+    return { ok: false, error: `Match "${matchId}" has invalid fields in ${label}.` };
+  }
+
+  return {
+    ok: true,
+    value: {
+      id,
+      name,
+      shortCode,
+      accentColor: accentColor.trim(),
+      playerIds,
+    },
+  };
+}
+
+function validateInningsMeta(
+  raw: unknown,
+  expectedInningsNumber: 1 | 2,
+  matchId: string
+): { ok: true; value: InningsStateMeta } | { ok: false; error: string } {
+  if (!isPlainObject(raw)) {
+    return { ok: false, error: `Match "${matchId}" has invalid inningsMeta[${expectedInningsNumber}].` };
+  }
+
+  const inningsNumber = readOwn(raw, 'inningsNumber');
+  if (inningsNumber !== expectedInningsNumber) {
+    return {
+      ok: false,
+      error: `Match "${matchId}" has mismatched inningsMeta[${expectedInningsNumber}].inningsNumber.`,
+    };
+  }
+
+  const battingSideId = readNonEmptyString(raw, 'battingSideId');
+  const bowlingSideId = readNonEmptyString(raw, 'bowlingSideId');
+  const openerStrikerId = readString(raw, 'openerStrikerId');
+  const openerNonStrikerId = readString(raw, 'openerNonStrikerId');
+  const openingBowlerId = readString(raw, 'openingBowlerId');
+
+  if (!battingSideId || !bowlingSideId || openerStrikerId === null || openerNonStrikerId === null || openingBowlerId === null) {
+    return {
+      ok: false,
+      error: `Match "${matchId}" has missing side or opener fields in inningsMeta[${expectedInningsNumber}].`,
+    };
+  }
+
+  const declaredRes = readOptionalBoolean(raw, 'declared');
+  if (!declaredRes.ok) {
+    return { ok: false, error: `Match "${matchId}" has invalid declared flag in inningsMeta[${expectedInningsNumber}].` };
+  }
+
+  const rawTarget = readOwn(raw, 'target');
+  let target: number | undefined;
+  if (rawTarget !== undefined && rawTarget !== null) {
+    if (!isFiniteIntInRange(rawTarget, 1, 100000)) {
+      return { ok: false, error: `Match "${matchId}" has invalid target in inningsMeta[${expectedInningsNumber}].` };
+    }
+    target = rawTarget;
+  }
+
+  const startedAt = readOwn(raw, 'startedAt');
+  if (!isFiniteTimestamp(startedAt)) {
+    return { ok: false, error: `Match "${matchId}" has invalid startedAt in inningsMeta[${expectedInningsNumber}].` };
+  }
+
+  const rawEndedAt = readOwn(raw, 'endedAt');
+  let endedAt: number | undefined;
+  if (rawEndedAt !== undefined && rawEndedAt !== null) {
+    if (!isFiniteTimestamp(rawEndedAt)) {
+      return { ok: false, error: `Match "${matchId}" has invalid endedAt in inningsMeta[${expectedInningsNumber}].` };
+    }
+    endedAt = rawEndedAt;
+  }
+
+  const clean: InningsStateMeta = {
+    inningsNumber: expectedInningsNumber,
+    battingSideId,
+    bowlingSideId,
+    openerStrikerId: openerStrikerId.trim(),
+    openerNonStrikerId: openerNonStrikerId.trim(),
+    openingBowlerId: openingBowlerId.trim(),
+    startedAt,
+  };
+  if (declaredRes.value !== undefined) clean.declared = declaredRes.value;
+  if (target !== undefined) clean.target = target;
+  if (endedAt !== undefined) clean.endedAt = endedAt;
+  return { ok: true, value: clean };
+}
+
+function validateMatchResult(raw: unknown, matchId: string): { ok: true; value?: MatchResult } | { ok: false; error: string } {
+  if (raw === undefined || raw === null) return { ok: true };
+  if (!isPlainObject(raw)) {
+    return { ok: false, error: `Match "${matchId}" has an invalid result object.` };
+  }
+  const type = readOwn(raw, 'type');
+  if (typeof type !== 'string' || !MATCH_RESULT_TYPES.has(type as MatchResult['type'])) {
+    return { ok: false, error: `Match "${matchId}" has an unsupported result.type.` };
+  }
+  const summary = readString(raw, 'summary');
+  if (summary === null) {
+    return { ok: false, error: `Match "${matchId}" has an invalid result.summary.` };
+  }
+  const winnerSideId = readOptionalString(raw, 'winnerSideId');
+  const winnerName = readOptionalString(raw, 'winnerName');
+  if (!winnerSideId.ok || !winnerName.ok) {
+    return { ok: false, error: `Match "${matchId}" has invalid winner fields in result.` };
+  }
+  const rawMargin = readOwn(raw, 'margin');
+  let margin: number | undefined;
+  if (rawMargin !== undefined && rawMargin !== null) {
+    if (!isFiniteNonNegInt(rawMargin, 100000)) {
+      return { ok: false, error: `Match "${matchId}" has an invalid result.margin.` };
+    }
+    margin = rawMargin;
+  }
+
+  const clean: MatchResult = {
+    type: type as MatchResult['type'],
+    summary,
+  };
+  if (winnerSideId.value !== undefined) clean.winnerSideId = winnerSideId.value;
+  if (winnerName.value !== undefined) clean.winnerName = winnerName.value;
+  if (margin !== undefined) clean.margin = margin;
+  return { ok: true, value: clean };
+}
+
+function validateMatch(raw: unknown, index: number, isV1: boolean, now: number): { ok: true; value: Match } | { ok: false; error: string } {
+  if (!isPlainObject(raw)) {
+    return { ok: false, error: `Match record at index ${index} must be an object.` };
+  }
+  const id = readNonEmptyString(raw, 'id');
+  if (!id) {
+    return { ok: false, error: `Match record at index ${index} is missing a valid id.` };
+  }
+
+  const title = readString(raw, 'title');
+  const venue = readString(raw, 'venue');
+  const date = readString(raw, 'date');
+  if (title === null || venue === null || date === null) {
+    return { ok: false, error: `Match "${id}" has invalid title, venue, or date.` };
+  }
+
+  const mode = readOwn(raw, 'mode');
+  if (typeof mode !== 'string' || !MATCH_MODES.has(mode as MatchMode)) {
+    return { ok: false, error: `Match "${id}" has an unsupported mode.` };
+  }
+
+  const status = readOwn(raw, 'status');
+  if (typeof status !== 'string' || !MATCH_STATUSES.has(status as MatchStatus)) {
+    return { ok: false, error: `Match "${id}" has an unsupported status.` };
+  }
+
+  const configRes = validateMatchConfig(readOwn(raw, 'config'), id);
+  if (!configRes.ok) return configRes;
+
+  const sideARes = validateMatchSide(readOwn(raw, 'sideA'), 'sideA', id);
+  if (!sideARes.ok) return sideARes;
+
+  const sideBRes = validateMatchSide(readOwn(raw, 'sideB'), 'sideB', id);
+  if (!sideBRes.ok) return sideBRes;
+
+  const tossWinnerSideId = readNonEmptyString(raw, 'tossWinnerSideId');
+  const battingFirstSideId = readNonEmptyString(raw, 'battingFirstSideId');
+  const tossDecision = readOwn(raw, 'tossDecision');
+  if (!tossWinnerSideId || !battingFirstSideId || typeof tossDecision !== 'string' || !TOSS_DECISIONS.has(tossDecision as TossDecision)) {
+    return { ok: false, error: `Match "${id}" has invalid toss fields.` };
+  }
+
+  const currentInningsNumber = readOwn(raw, 'currentInningsNumber');
+  if (currentInningsNumber !== 1 && currentInningsNumber !== 2) {
+    return { ok: false, error: `Match "${id}" has an invalid currentInningsNumber.` };
+  }
+
+  const rawInningsMeta = readOwn(raw, 'inningsMeta');
+  if (!isPlainObject(rawInningsMeta)) {
+    return { ok: false, error: `Match "${id}" is missing inningsMeta.` };
+  }
+  const inn1Res = validateInningsMeta(readOwn(rawInningsMeta, '1'), 1, id);
+  if (!inn1Res.ok) return inn1Res;
+
+  const rawInn2 = readOwn(rawInningsMeta, '2');
+  let inn2: InningsStateMeta | undefined;
+  if (rawInn2 !== undefined && rawInn2 !== null) {
+    const inn2Res = validateInningsMeta(rawInn2, 2, id);
+    if (!inn2Res.ok) return inn2Res;
+    inn2 = inn2Res.value;
+  }
+
+  const resultRes = validateMatchResult(readOwn(raw, 'result'), id);
+  if (!resultRes.ok) return resultRes;
+
+  const rawCreatedAt = readOwn(raw, 'createdAt');
+  let createdAt: number;
+  if (rawCreatedAt === undefined && isV1) {
+    createdAt = inn1Res.value.startedAt || now;
+  } else if (isFiniteTimestamp(rawCreatedAt)) {
+    createdAt = rawCreatedAt;
+  } else {
+    return { ok: false, error: `Match "${id}" has an invalid createdAt timestamp.` };
+  }
+
+  const rawUpdatedAt = readOwn(raw, 'updatedAt');
+  let updatedAt: number;
+  if ((rawUpdatedAt === undefined || rawUpdatedAt === null) && isV1) {
+    updatedAt = createdAt || now;
+  } else if (isFiniteTimestamp(rawUpdatedAt)) {
+    updatedAt = rawUpdatedAt;
+  } else {
+    return { ok: false, error: `Match "${id}" has an invalid updatedAt timestamp.` };
+  }
+
+  const inningsMeta: Match['inningsMeta'] = { 1: inn1Res.value };
+  if (inn2) inningsMeta[2] = inn2;
+
+  const clean: Match = {
+    id,
+    title,
+    venue,
+    date,
+    mode: mode as MatchMode,
+    status: status as MatchStatus,
+    config: configRes.value,
+    sideA: sideARes.value,
+    sideB: sideBRes.value,
+    tossWinnerSideId,
+    tossDecision: tossDecision as TossDecision,
+    battingFirstSideId,
+    currentInningsNumber,
+    inningsMeta,
+    createdAt,
+    updatedAt,
+  };
+  if (resultRes.value !== undefined) clean.result = resultRes.value;
+  return { ok: true, value: clean };
+}
+
+function validateWicketInfo(raw: unknown, deliveryId: string): { ok: true; value?: WicketInfo } | { ok: false; error: string } {
+  if (raw === undefined || raw === null) return { ok: true };
+  if (!isPlainObject(raw)) {
+    return { ok: false, error: `Delivery "${deliveryId}" has an invalid wicket object.` };
+  }
+  const dismissalType = readOwn(raw, 'dismissalType');
+  if (typeof dismissalType !== 'string' || !DISMISSAL_TYPES.has(dismissalType as DismissalType)) {
+    return { ok: false, error: `Delivery "${deliveryId}" has an unsupported dismissalType.` };
+  }
+  const dismissedPlayerId = readString(raw, 'dismissedPlayerId');
+  if (dismissedPlayerId === null) {
+    return { ok: false, error: `Delivery "${deliveryId}" has an invalid dismissedPlayerId.` };
+  }
+  const fielderId = readOptionalString(raw, 'fielderId');
+  const nextBatterId = readOptionalString(raw, 'nextBatterId');
+  const crossed = readOptionalBoolean(raw, 'crossed');
+  const isStrikeEnd = readOptionalBoolean(raw, 'isStrikeEnd');
+  if (!fielderId.ok || !nextBatterId.ok || !crossed.ok || !isStrikeEnd.ok) {
+    return { ok: false, error: `Delivery "${deliveryId}" has invalid optional wicket fields.` };
+  }
+
+  const clean: WicketInfo = {
+    dismissalType: dismissalType as DismissalType,
+    dismissedPlayerId,
+  };
+  if (fielderId.value !== undefined) clean.fielderId = fielderId.value;
+  if (nextBatterId.value !== undefined) clean.nextBatterId = nextBatterId.value;
+  if (crossed.value !== undefined) clean.crossed = crossed.value;
+  if (isStrikeEnd.value !== undefined) clean.isStrikeEnd = isStrikeEnd.value;
+  return { ok: true, value: clean };
+}
+
+function validateDelivery(raw: unknown, index: number): { ok: true; value: DeliveryEvent } | { ok: false; error: string } {
+  if (!isPlainObject(raw)) {
+    return { ok: false, error: `Delivery record at index ${index} must be an object.` };
+  }
+  const id = readNonEmptyString(raw, 'id');
+  const matchId = readNonEmptyString(raw, 'matchId');
+  if (!id || !matchId) {
+    return { ok: false, error: `Delivery record at index ${index} is missing a valid id or matchId.` };
+  }
+
+  const inningsNumber = readOwn(raw, 'inningsNumber');
+  if (inningsNumber !== 1 && inningsNumber !== 2) {
+    return { ok: false, error: `Delivery "${id}" has an invalid inningsNumber (must be 1 or 2).` };
+  }
+
+  const sequence = readOwn(raw, 'sequence');
+  if (!isFiniteIntInRange(sequence, 1, Number.MAX_SAFE_INTEGER)) {
+    return { ok: false, error: `Delivery "${id}" has an invalid sequence number.` };
+  }
+
+  const timestamp = readOwn(raw, 'timestamp');
+  if (!isFiniteTimestamp(timestamp)) {
+    return { ok: false, error: `Delivery "${id}" has an invalid timestamp.` };
+  }
+
+  const strikerId = readString(raw, 'strikerId');
+  const nonStrikerId = readString(raw, 'nonStrikerId');
+  const bowlerId = readString(raw, 'bowlerId');
+  if (strikerId === null || nonStrikerId === null || bowlerId === null) {
+    return { ok: false, error: `Delivery "${id}" has invalid strikerId, nonStrikerId, or bowlerId.` };
+  }
+
+  const batRuns = readOwn(raw, 'batRuns');
+  if (!isFiniteIntInRange(batRuns, 0, 20)) {
+    return { ok: false, error: `Delivery "${id}" has invalid batRuns.` };
+  }
+
+  const extraRuns = readOwn(raw, 'extraRuns');
+  if (!isFiniteIntInRange(extraRuns, 0, 20)) {
+    return { ok: false, error: `Delivery "${id}" has invalid extraRuns.` };
+  }
+
+  const rawExtraType = readOwn(raw, 'extraType');
+  let extraType: ExtraType | undefined;
+  if (rawExtraType !== undefined && rawExtraType !== null) {
+    if (typeof rawExtraType !== 'string' || !EXTRA_TYPES.has(rawExtraType as ExtraType)) {
+      return { ok: false, error: `Delivery "${id}" has an unsupported extraType.` };
+    }
+    extraType = rawExtraType as ExtraType;
+  }
+
+  const wicketRes = validateWicketInfo(readOwn(raw, 'wicket'), id);
+  if (!wicketRes.ok) return wicketRes;
+
+  const noteRes = readOptionalString(raw, 'note');
+  const swapRes = readOptionalBoolean(raw, 'swapStrikeBefore');
+  const freeHitRes = readOptionalBoolean(raw, 'isFreeHit');
+  if (!noteRes.ok || !swapRes.ok || !freeHitRes.ok) {
+    return { ok: false, error: `Delivery "${id}" has invalid optional delivery fields.` };
+  }
+
+  const clean: DeliveryEvent = {
+    id,
+    matchId,
+    inningsNumber,
+    sequence,
+    timestamp,
+    strikerId,
+    nonStrikerId,
+    bowlerId,
+    batRuns,
+    extraRuns,
+  };
+  if (extraType !== undefined) clean.extraType = extraType;
+  if (wicketRes.value !== undefined) clean.wicket = wicketRes.value;
+  if (noteRes.value !== undefined) clean.note = noteRes.value;
+  if (swapRes.value !== undefined) clean.swapStrikeBefore = swapRes.value;
+  if (freeHitRes.value !== undefined) clean.isFreeHit = freeHitRes.value;
+  return { ok: true, value: clean };
+}
+
+export function validateAndNormalizeBackup(
+  raw: unknown,
+  now: number = Date.now()
+): BackupValidationResult {
+  if (!isPlainObject(raw)) {
+    return { valid: false, error: 'Backup file must be a valid JSON object.' };
+  }
+
+  if (readOwn(raw, 'app') !== BACKUP_APP_ID) {
+    return { valid: false, error: 'This JSON file is not a Crease Cricket Scorecard backup.' };
+  }
+
+  const rawSchemaVersion = readOwn(raw, 'schemaVersion');
+  if (typeof rawSchemaVersion !== 'number' || !Number.isFinite(rawSchemaVersion) || !Number.isInteger(rawSchemaVersion)) {
+    return { valid: false, error: 'Backup schemaVersion is missing or not a valid integer.' };
+  }
+
+  if (!(SUPPORTED_BACKUP_SCHEMA_VERSIONS as readonly number[]).includes(rawSchemaVersion)) {
+    return {
+      valid: false,
+      error:
+        rawSchemaVersion > LATEST_BACKUP_SCHEMA_VERSION
+          ? `Backup schema version v${rawSchemaVersion} is newer than this app supports (v${LATEST_BACKUP_SCHEMA_VERSION}).`
+          : `Backup schema version v${rawSchemaVersion} is not supported.`,
+    };
+  }
+
+  const isV1 = rawSchemaVersion === 1;
+
+  const exportedAt = readOwn(raw, 'exportedAt');
+  if (typeof exportedAt !== 'string' || exportedAt.trim().length === 0 || !Number.isFinite(Date.parse(exportedAt))) {
+    return { valid: false, error: 'Backup is missing a valid exportedAt timestamp.' };
+  }
+
+  const rawPlayers = readOwn(raw, 'players');
+  const rawTeams = readOwn(raw, 'teams');
+  const rawMatches = readOwn(raw, 'matches');
+  const rawDeliveries = readOwn(raw, 'deliveries');
+
+  if (!Array.isArray(rawPlayers) || !Array.isArray(rawTeams) || !Array.isArray(rawMatches) || !Array.isArray(rawDeliveries)) {
+    return {
+      valid: false,
+      error: 'Backup is missing required collections (players, teams, matches, deliveries).',
+    };
+  }
+
+  const players: Player[] = [];
+  const playerIds = new Set<string>();
+  for (let i = 0; i < rawPlayers.length; i++) {
+    const res = validatePlayer(rawPlayers[i], i, isV1, now);
+    if (!res.ok) return { valid: false, error: res.error };
+    if (playerIds.has(res.value.id)) {
+      return { valid: false, error: `Backup contains duplicate player id "${res.value.id}".` };
+    }
+    playerIds.add(res.value.id);
+    players.push(res.value);
+  }
+
+  const teams: Team[] = [];
+  const teamIds = new Set<string>();
+  for (let i = 0; i < rawTeams.length; i++) {
+    const res = validateTeam(rawTeams[i], i, isV1, now);
+    if (!res.ok) return { valid: false, error: res.error };
+    if (teamIds.has(res.value.id)) {
+      return { valid: false, error: `Backup contains duplicate team id "${res.value.id}".` };
+    }
+    teamIds.add(res.value.id);
+    teams.push(res.value);
+  }
+
+  const matches: Match[] = [];
+  const matchIds = new Set<string>();
+  for (let i = 0; i < rawMatches.length; i++) {
+    const res = validateMatch(rawMatches[i], i, isV1, now);
+    if (!res.ok) return { valid: false, error: res.error };
+    if (matchIds.has(res.value.id)) {
+      return { valid: false, error: `Backup contains duplicate match id "${res.value.id}".` };
+    }
+    matchIds.add(res.value.id);
+    matches.push(res.value);
+  }
+
+  const deliveries: DeliveryEvent[] = [];
+  const deliveryIds = new Set<string>();
+  const sequenceKeys = new Set<string>();
+  for (let i = 0; i < rawDeliveries.length; i++) {
+    const res = validateDelivery(rawDeliveries[i], i);
+    if (!res.ok) return { valid: false, error: res.error };
+    if (deliveryIds.has(res.value.id)) {
+      return { valid: false, error: `Backup contains duplicate delivery id "${res.value.id}".` };
+    }
+    const seqKey = `${res.value.matchId}::${res.value.sequence}`;
+    if (sequenceKeys.has(seqKey)) {
+      return {
+        valid: false,
+        error: `Backup contains overlapping delivery sequence ${res.value.sequence} for match "${res.value.matchId}".`,
+      };
+    }
+    deliveryIds.add(res.value.id);
+    sequenceKeys.add(seqKey);
+    deliveries.push(res.value);
+  }
+
+  return {
+    valid: true,
+    sourceSchemaVersion: rawSchemaVersion,
+    migratedFrom: isV1 ? 1 : undefined,
+    payload: {
+      schemaVersion: LATEST_BACKUP_SCHEMA_VERSION,
+      app: BACKUP_APP_ID,
+      exportedAt: exportedAt.trim(),
+      players,
+      teams,
+      matches,
+      deliveries,
+    },
+  };
+}
+
+export function validateDeliveryReferences(
+  payload: BackupPayload,
+  mode: RestoreMode,
+  existingMatchIds: ReadonlySet<string> = new Set()
+): { valid: boolean; error?: string } {
+  const payloadMatchIds = new Set(payload.matches.map((m) => m.id));
+  for (const d of payload.deliveries) {
+    const inPayload = payloadMatchIds.has(d.matchId);
+    const inExisting = mode === 'merge' && existingMatchIds.has(d.matchId);
+    if (!inPayload && !inExisting) {
+      return {
+        valid: false,
+        error:
+          mode === 'replace'
+            ? `Delivery "${d.id}" references match "${d.matchId}", which is missing from this backup.`
+            : `Delivery "${d.id}" references match "${d.matchId}", which does not exist in this backup or local database.`,
+      };
+    }
+  }
+  return { valid: true };
+}
+
+function shouldTakeIncoming(
+  incomingUpdatedAt: number,
+  localUpdatedAt: number,
+  policy: ConflictPolicy
+): boolean {
+  if (policy === 'overwrite') return true;
+  if (policy === 'skip') return false;
+  return incomingUpdatedAt > localUpdatedAt;
+}
+
+export function buildRestorePlan(
+  payload: BackupPayload,
+  existing: ExistingDatabaseSnapshot,
+  mode: RestoreMode,
+  policy: ConflictPolicy = 'newest'
+): ResolvedRestorePlan {
+  const existingMatchMap = new Map(existing.matches.map((m) => [m.id, m]));
+  const existingMatchIds = new Set(existingMatchMap.keys());
+
+  const refCheck = validateDeliveryReferences(payload, mode, existingMatchIds);
+  const emptyPreview: RestorePreviewSummary = {
+    newPlayers: 0,
+    conflictingPlayers: 0,
+    playersToWrite: 0,
+    playersSkipped: 0,
+    newTeams: 0,
+    conflictingTeams: 0,
+    teamsToWrite: 0,
+    teamsSkipped: 0,
+    newMatches: 0,
+    conflictingMatches: 0,
+    matchesToWrite: 0,
+    matchesSkipped: 0,
+    matchChoices: { incoming: 0, local: 0 },
+    newDeliveries: 0,
+    conflictingDeliveries: 0,
+    deliveriesToWrite: 0,
+    deliveriesSkipped: 0,
+    totalIncoming: {
+      players: payload.players.length,
+      teams: payload.teams.length,
+      matches: payload.matches.length,
+      deliveries: payload.deliveries.length,
+    },
+  };
+
+  if (!refCheck.valid) {
+    return {
+      valid: false,
+      error: refCheck.error,
+      playersToPut: [],
+      teamsToPut: [],
+      matchesToPut: [],
+      deliveriesToPut: [],
+      matchIdsToDeleteDeliveries: [],
+      matchIdsToRefresh: [],
+      preview: emptyPreview,
+    };
+  }
+
+  if (mode === 'replace') {
+    const preview: RestorePreviewSummary = {
+      newPlayers: payload.players.length,
+      conflictingPlayers: 0,
+      playersToWrite: payload.players.length,
+      playersSkipped: 0,
+      newTeams: payload.teams.length,
+      conflictingTeams: 0,
+      teamsToWrite: payload.teams.length,
+      teamsSkipped: 0,
+      newMatches: payload.matches.length,
+      conflictingMatches: 0,
+      matchesToWrite: payload.matches.length,
+      matchesSkipped: 0,
+      matchChoices: { incoming: payload.matches.length, local: 0 },
+      newDeliveries: payload.deliveries.length,
+      conflictingDeliveries: 0,
+      deliveriesToWrite: payload.deliveries.length,
+      deliveriesSkipped: 0,
+      totalIncoming: emptyPreview.totalIncoming,
+    };
+    return {
+      valid: true,
+      playersToPut: payload.players,
+      teamsToPut: payload.teams,
+      matchesToPut: payload.matches,
+      deliveriesToPut: payload.deliveries,
+      matchIdsToDeleteDeliveries: [],
+      matchIdsToRefresh: payload.matches.map((m) => m.id),
+      preview,
+    };
+  }
+
+  const existingPlayers = new Map(existing.players.map((p) => [p.id, p]));
+  const existingTeams = new Map(existing.teams.map((t) => [t.id, t]));
+  const existingDeliveriesById = new Map(existing.deliveries.map((d) => [d.id, d]));
+
+  const incomingDeliveriesByMatch = new Map<string, DeliveryEvent[]>();
+  for (const d of payload.deliveries) {
+    const list = incomingDeliveriesByMatch.get(d.matchId);
+    if (list) list.push(d);
+    else incomingDeliveriesByMatch.set(d.matchId, [d]);
+  }
+
+  const localDeliveriesByMatch = new Map<string, DeliveryEvent[]>();
+  for (const d of existing.deliveries) {
+    const list = localDeliveriesByMatch.get(d.matchId);
+    if (list) list.push(d);
+    else localDeliveriesByMatch.set(d.matchId, [d]);
+  }
+
+  const playersToPut: Player[] = [];
+  let newPlayers = 0;
+  let conflictingPlayers = 0;
+  let playersSkipped = 0;
+  for (const player of payload.players) {
+    const local = existingPlayers.get(player.id);
+    if (!local) {
+      newPlayers += 1;
+      playersToPut.push(player);
+    } else {
+      conflictingPlayers += 1;
+      if (shouldTakeIncoming(player.updatedAt, local.updatedAt, policy)) {
+        playersToPut.push(player);
+      } else {
+        playersSkipped += 1;
+      }
+    }
+  }
+
+  const teamsToPut: Team[] = [];
+  let newTeams = 0;
+  let conflictingTeams = 0;
+  let teamsSkipped = 0;
+  for (const team of payload.teams) {
+    const local = existingTeams.get(team.id);
+    if (!local) {
+      newTeams += 1;
+      teamsToPut.push(team);
+    } else {
+      conflictingTeams += 1;
+      if (shouldTakeIncoming(team.updatedAt, local.updatedAt, policy)) {
+        teamsToPut.push(team);
+      } else {
+        teamsSkipped += 1;
+      }
+    }
+  }
+
+  const matchesToPut: Match[] = [];
+  const deliveriesToPut: DeliveryEvent[] = [];
+  const matchIdsToDeleteDeliveries: string[] = [];
+  const matchIdsToRefresh = new Set<string>();
+  const handledMatchIds = new Set<string>();
+
+  let newMatches = 0;
+  let conflictingMatches = 0;
+  let matchesSkipped = 0;
+  let incomingMatchChoices = 0;
+  let localMatchChoices = 0;
+  let newDeliveries = 0;
+  let conflictingDeliveries = 0;
+  let deliveriesSkipped = 0;
+
+  // Match-level atomic stream selection (never mix local and incoming streams for the same matchId)
+  for (const match of payload.matches) {
+    handledMatchIds.add(match.id);
+    const incomingStream = incomingDeliveriesByMatch.get(match.id) ?? [];
+    const localMatch = existingMatchMap.get(match.id);
+
+    if (!localMatch) {
+      newMatches += 1;
+      incomingMatchChoices += 1;
+      matchesToPut.push(match);
+      newDeliveries += incomingStream.length;
+      deliveriesToPut.push(...incomingStream);
+      matchIdsToRefresh.add(match.id);
+    } else {
+      conflictingMatches += 1;
+      const takeIncoming = shouldTakeIncoming(match.updatedAt, localMatch.updatedAt, policy);
+      if (takeIncoming) {
+        incomingMatchChoices += 1;
+        matchesToPut.push(match);
+        matchIdsToDeleteDeliveries.push(match.id);
+        deliveriesToPut.push(...incomingStream);
+        matchIdsToRefresh.add(match.id);
+        conflictingDeliveries += incomingStream.length;
+      } else {
+        localMatchChoices += 1;
+        matchesSkipped += 1;
+        conflictingDeliveries += incomingStream.length;
+        deliveriesSkipped += incomingStream.length;
+      }
+    }
+  }
+
+  // Incoming deliveries referencing local-only matches (valid only in merge mode)
+  for (const [matchId, incomingStream] of incomingDeliveriesByMatch.entries()) {
+    if (handledMatchIds.has(matchId)) continue;
+    const localStream = localDeliveriesByMatch.get(matchId) ?? [];
+    const localSequences = new Map(localStream.map((d) => [d.sequence, d]));
+    let matchTouched = false;
+
+    for (const d of incomingStream) {
+      const localById = existingDeliveriesById.get(d.id);
+      const localBySeq = localSequences.get(d.sequence);
+
+      if (localById) {
+        conflictingDeliveries += 1;
+        if (localById.matchId !== d.matchId) {
+          deliveriesSkipped += 1;
+        } else if (shouldTakeIncoming(d.timestamp, localById.timestamp, policy)) {
+          deliveriesToPut.push(d);
+          matchTouched = true;
+        } else {
+          deliveriesSkipped += 1;
+        }
+      } else if (localBySeq) {
+        // Avoid concatenating divergent delivery streams with overlapping sequence numbers
+        conflictingDeliveries += 1;
+        deliveriesSkipped += 1;
+      } else {
+        newDeliveries += 1;
+        deliveriesToPut.push(d);
+        matchTouched = true;
+      }
+    }
+
+    if (matchTouched) {
+      matchIdsToRefresh.add(matchId);
+    }
+  }
+
+  return {
+    valid: true,
+    playersToPut,
+    teamsToPut,
+    matchesToPut,
+    deliveriesToPut,
+    matchIdsToDeleteDeliveries,
+    matchIdsToRefresh: Array.from(matchIdsToRefresh),
+    preview: {
+      newPlayers,
+      conflictingPlayers,
+      playersToWrite: playersToPut.length,
+      playersSkipped,
+      newTeams,
+      conflictingTeams,
+      teamsToWrite: teamsToPut.length,
+      teamsSkipped,
+      newMatches,
+      conflictingMatches,
+      matchesToWrite: matchesToPut.length,
+      matchesSkipped,
+      matchChoices: {
+        incoming: incomingMatchChoices,
+        local: localMatchChoices,
+      },
+      newDeliveries,
+      conflictingDeliveries,
+      deliveriesToWrite: deliveriesToPut.length,
+      deliveriesSkipped,
+      totalIncoming: emptyPreview.totalIncoming,
+    },
+  };
+}

@@ -1,10 +1,14 @@
 import type { DeliveryEvent, Match, Player, Team } from '../types/cricket';
 import { db, refreshMatchSummary } from './database';
 
-export async function loadSampleClubData(): Promise<void> {
-  const existing = await db.players.count();
-  if (existing > 0) return;
+export interface SeedResult {
+  playersAdded: number;
+  teamsAdded: number;
+  matchesAdded: number;
+  deliveriesAdded: number;
+}
 
+export async function loadSampleClubData(): Promise<SeedResult> {
   const now = Date.now();
   const makePlayer = (
     id: string,
@@ -221,11 +225,42 @@ export async function loadSampleClubData(): Promise<void> {
     ev(2, 'p_omar', 'p_dan', 'p_vikram', 2),
   ];
 
-  await db.transaction('rw', [db.players, db.teams, db.matches, db.deliveries], async () => {
-    await db.players.bulkPut(players);
-    await db.teams.bulkPut(teams);
-    await db.matches.put(match);
-    await db.deliveries.bulkPut(deliveries);
-    await refreshMatchSummary(matchId);
+  return await db.transaction('rw', [db.players, db.teams, db.matches, db.deliveries], async () => {
+    const [existingPlayers, existingTeams, existingMatch] = await Promise.all([
+      db.players.bulkGet(players.map((p) => p.id)),
+      db.teams.bulkGet(teams.map((t) => t.id)),
+      db.matches.get(matchId),
+    ]);
+
+    const playersToAdd = players.filter((_, idx) => !existingPlayers[idx]);
+    const teamsToAdd = teams.filter((_, idx) => !existingTeams[idx]);
+
+    if (playersToAdd.length > 0) {
+      await db.players.bulkAdd(playersToAdd);
+    }
+    if (teamsToAdd.length > 0) {
+      await db.teams.bulkAdd(teamsToAdd);
+    }
+
+    let matchesAdded = 0;
+    let deliveriesAdded = 0;
+    if (!existingMatch) {
+      const existingDeliveries = await db.deliveries.bulkGet(deliveries.map((d) => d.id));
+      const deliveriesToAdd = deliveries.filter((_, idx) => !existingDeliveries[idx]);
+      await db.matches.add(match);
+      matchesAdded = 1;
+      if (deliveriesToAdd.length > 0) {
+        await db.deliveries.bulkAdd(deliveriesToAdd);
+        deliveriesAdded = deliveriesToAdd.length;
+      }
+      await refreshMatchSummary(matchId);
+    }
+
+    return {
+      playersAdded: playersToAdd.length,
+      teamsAdded: teamsToAdd.length,
+      matchesAdded,
+      deliveriesAdded,
+    };
   });
 }
