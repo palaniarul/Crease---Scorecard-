@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <rect width="512" height="512" rx="112" fill="#0E6B47"/>
+  <rect x="64" y="64" width="384" height="384" rx="80" fill="none" stroke="#FFFFFF" stroke-opacity="0.18" stroke-width="6"/>
+  <!-- Three cricket stumps -->
+  <rect x="176" y="136" width="26" height="240" rx="13" fill="#F4F6F5"/>
+  <rect x="243" y="136" width="26" height="240" rx="13" fill="#F4F6F5"/>
+  <rect x="310" y="136" width="26" height="240" rx="13" fill="#F4F6F5"/>
+  <!-- Bails -->
+  <rect x="176" y="120" width="80" height="14" rx="7" fill="#D9F0E5"/>
+  <rect x="256" y="120" width="80" height="14" rx="7" fill="#D9F0E5"/>
+  <!-- Cricket ball -->
+  <circle cx="332" cy="322" r="68" fill="#C02E2E"/>
+  <path d="M276 286 Q332 322 388 358" fill="none" stroke="#F4F6F5" stroke-width="7" stroke-linecap="round" stroke-dasharray="10 10"/>
+</svg>
