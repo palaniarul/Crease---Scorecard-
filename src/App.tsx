@@ -1,9 +1,22 @@
-import { useMemo, useState } from 'react';
+import { Component, useEffect, useMemo, useState, type ErrorInfo, type ReactNode } from 'react';
 import { useLiveQuery } from 'dexie-react-hooks';
-import { db } from './db/database';
+import {
+  clearStorageIssue,
+  db,
+  getDatabaseErrorMessage,
+  subscribeStorageIssue,
+  type StorageIssue,
+} from './db/database';
 import { computeAllPlayerCareerStats } from './engine/scoring';
 import { useTheme } from './hooks/useTheme';
-import type { Player } from './types/cricket';
+import type { DeliveryEvent, Match, Player, Team } from './types/cricket';
+import {
+  LAST_ROUTE_STORAGE_KEY,
+  formatRouteHash,
+  parseRouteFromHash,
+  resolveInitialRoute,
+  serializeStoredRoute,
+} from './utils/recovery';
 import { LayoutShell, type AppView } from './components/LayoutShell';
 import { DashboardView } from './components/DashboardView';
 import { PlayersView } from './components/PlayersView';
@@ -15,16 +28,125 @@ import { HistoryStatsView } from './components/HistoryStatsView';
 import { DataSettingsView } from './components/DataSettingsView';
 import { PlayerProfileModal } from './components/PlayerProfileModal';
 
-export default function App() {
-  const { theme, toggleTheme } = useTheme();
-  const [activeView, setActiveView] = useState<AppView>('dashboard');
-  const [activeMatchId, setActiveMatchId] = useState<string | null>(null);
-  const [selectedPlayer, setSelectedPlayer] = useState<Player | null>(null);
+const EMPTY_PLAYERS: Player[] = [];
+const EMPTY_TEAMS: Team[] = [];
+const EMPTY_MATCHES: Match[] = [];
+const EMPTY_DELIVERIES: DeliveryEvent[] = [];
 
-  const players = useLiveQuery(() => db.players.toArray(), [], []);
-  const teams = useLiveQuery(() => db.teams.toArray(), [], []);
-  const matches = useLiveQuery(() => db.matches.toArray(), [], []);
-  const allDeliveries = useLiveQuery(() => db.deliveries.toArray(), [], []);
+function safeReadStoredRoute(): string | null {
+  try {
+    return window.localStorage.getItem(LAST_ROUTE_STORAGE_KEY);
+  } catch {
+    return null;
+  }
+}
+
+function safeWriteStoredRoute(view: AppView, matchId: string | null): void {
+  try {
+    window.localStorage.setItem(LAST_ROUTE_STORAGE_KEY, serializeStoredRoute(view, matchId));
+  } catch {
+    // Ignore storage quota or privacy-mode errors for route cache
+  }
+}
+
+interface ErrorBoundaryState {
+  hasError: boolean;
+  message: string;
+}
+
+class StorageErrorBoundary extends Component<{ children: ReactNode }, ErrorBoundaryState> {
+  state: ErrorBoundaryState = { hasError: false, message: '' };
+
+  static getDerivedStateFromError(error: unknown): ErrorBoundaryState {
+    return {
+      hasError: true,
+      message: getDatabaseErrorMessage(
+        error,
+        'An unexpected error occurred while reading local match data. Reload to recover safely.'
+      ),
+    };
+  }
+
+  componentDidCatch(_error: unknown, _info: ErrorInfo): void {
+    // Error is already surfaced cleanly through fallback UI
+  }
+
+  render() {
+    if (this.state.hasError) {
+      return (
+        <div className="min-h-screen flex items-center justify-center p-4 bg-[#f3f5f8] dark:bg-[#0d1117]">
+          <div
+            role="alert"
+            className="w-full max-w-md rounded-2xl border border-[#C02E2E]/30 bg-white dark:bg-[#161b22] p-6 text-center shadow-sm"
+          >
+            <h1 className="text-lg font-bold text-[#111827] dark:text-white">
+              Unable to load Crease
+            </h1>
+            <p className="mt-2 text-sm text-[#4b5563] dark:text-[#9ca3af]">{this.state.message}</p>
+            <button
+              type="button"
+              onClick={() => window.location.reload()}
+              className="mt-5 inline-flex items-center justify-center rounded-xl bg-[#0F766E] px-5 py-2.5 text-sm font-semibold text-white hover:opacity-90"
+            >
+              Reload App
+            </button>
+          </div>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
+
+function AppContent() {
+  const { theme, toggleTheme } = useTheme();
+  const [route, setRoute] = useState<{ view: AppView; matchId: string | null }>(() =>
+    resolveInitialRoute(window.location.hash, safeReadStoredRoute())
+  );
+  const [selectedPlayer, setSelectedPlayer] = useState<Player | null>(null);
+  const [storageIssue, setStorageIssue] = useState<StorageIssue | null>(null);
+
+  const activeView = route.view;
+  const activeMatchId = route.matchId;
+
+  useEffect(() => subscribeStorageIssue(setStorageIssue), []);
+
+  useEffect(() => {
+    const nextHash = formatRouteHash(activeView, activeMatchId);
+    if (window.location.hash !== nextHash) {
+      try {
+        window.history.replaceState(null, '', nextHash);
+      } catch {
+        // Ignore history restrictions in sandboxed environments
+      }
+    }
+    safeWriteStoredRoute(activeView, activeMatchId);
+  }, [activeView, activeMatchId]);
+
+  useEffect(() => {
+    const onHashChange = () => {
+      const parsed = parseRouteFromHash(window.location.hash);
+      setRoute(parsed ?? { view: 'dashboard', matchId: null });
+    };
+    window.addEventListener('hashchange', onHashChange);
+    return () => window.removeEventListener('hashchange', onHashChange);
+  }, []);
+
+  const playersQuery = useLiveQuery(() => db.players.toArray(), []);
+  const teamsQuery = useLiveQuery(() => db.teams.toArray(), []);
+  const matchesQuery = useLiveQuery(() => db.matches.toArray(), []);
+  const deliveriesQuery = useLiveQuery(() => db.deliveries.toArray(), []);
+
+  const isLoadingData =
+    playersQuery === undefined ||
+    teamsQuery === undefined ||
+    matchesQuery === undefined ||
+    deliveriesQuery === undefined;
+
+  const players = playersQuery ?? EMPTY_PLAYERS;
+  const teams = teamsQuery ?? EMPTY_TEAMS;
+  const matches = matchesQuery ?? EMPTY_MATCHES;
+  const allDeliveries = deliveriesQuery ?? EMPTY_DELIVERIES;
 
   const playerNameMap = useMemo(() => {
     const rec: Record<string, string> = {};
@@ -43,24 +165,29 @@ export default function App() {
   );
 
   const activeMatchDeliveries = useMemo(
-    () => (activeMatchId ? allDeliveries.filter((d) => d.matchId === activeMatchId) : []),
+    () => (activeMatchId ? allDeliveries.filter((d) => d.matchId === activeMatchId) : EMPTY_DELIVERIES),
     [allDeliveries, activeMatchId]
   );
 
   const openLiveMatch = (matchId: string) => {
-    setActiveMatchId(matchId);
-    setActiveView('live');
+    setRoute({ view: 'live', matchId });
+    window.scrollTo({ top: 0, behavior: 'auto' });
   };
 
   const openScorecard = (matchId: string) => {
-    setActiveMatchId(matchId);
-    setActiveView('scorecard');
+    setRoute({ view: 'scorecard', matchId });
+    window.scrollTo({ top: 0, behavior: 'auto' });
   };
 
   const handleNavigate = (view: AppView) => {
-    setActiveView(view);
+    setRoute((prev) => ({
+      view,
+      matchId: view === 'live' || view === 'scorecard' ? prev.matchId : null,
+    }));
     window.scrollTo({ top: 0, behavior: 'auto' });
   };
+
+  const isMatchView = activeView === 'live' || activeView === 'scorecard';
 
   return (
     <LayoutShell
@@ -69,6 +196,55 @@ export default function App() {
       onNewMatch={() => handleNavigate('new-match')}
       hideBottomNav={activeView === 'live' || activeView === 'new-match'}
     >
+      {storageIssue && (
+        <div
+          role="alert"
+          className="mb-4 rounded-xl border border-[#C02E2E]/40 bg-[#C02E2E]/10 px-4 py-3 text-sm text-[#7f1d1d] dark:text-[#fecaca]"
+        >
+          <p className="font-medium">{storageIssue.message}</p>
+          <div className="mt-2 flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => window.location.reload()}
+              className="rounded-lg bg-[#C02E2E] px-3 py-1.5 text-xs font-semibold text-white hover:opacity-90"
+            >
+              Reload
+            </button>
+            <button
+              type="button"
+              onClick={clearStorageIssue}
+              className="rounded-lg border border-current/25 px-3 py-1.5 text-xs font-semibold hover:bg-black/5 dark:hover:bg-white/5"
+            >
+              Dismiss
+            </button>
+          </div>
+        </div>
+      )}
+
+      {isMatchView && isLoadingData && (
+        <div className="mx-auto mt-10 max-w-md rounded-2xl border border-black/10 dark:border-white/10 bg-white dark:bg-[#161b22] p-6 text-center">
+          <p className="text-sm font-medium text-[#4b5563] dark:text-[#9ca3af]">
+            Loading match from local storage...
+          </p>
+        </div>
+      )}
+
+      {isMatchView && !isLoadingData && !activeMatch && (
+        <div className="mx-auto mt-10 max-w-md rounded-2xl border border-black/10 dark:border-white/10 bg-white dark:bg-[#161b22] p-6 text-center">
+          <h2 className="text-base font-bold text-[#111827] dark:text-white">Match not found</h2>
+          <p className="mt-2 text-sm text-[#4b5563] dark:text-[#9ca3af]">
+            This match may have been deleted or is no longer stored on this device.
+          </p>
+          <button
+            type="button"
+            onClick={() => handleNavigate('dashboard')}
+            className="mt-4 inline-flex items-center justify-center rounded-xl bg-[#0F766E] px-4 py-2 text-sm font-semibold text-white hover:opacity-90"
+          >
+            Back to Dashboard
+          </button>
+        </div>
+      )}
+
       {activeView === 'dashboard' && (
         <DashboardView
           matches={matches}
@@ -104,23 +280,23 @@ export default function App() {
         />
       )}
 
-      {activeView === 'live' && activeMatch && (
+      {activeView === 'live' && !isLoadingData && activeMatch && (
         <LiveScoringView
           match={activeMatch}
           deliveries={activeMatchDeliveries}
           players={players}
           onBack={() => handleNavigate('dashboard')}
-          onOpenScorecard={() => setActiveView('scorecard')}
+          onOpenScorecard={() => activeMatchId && openScorecard(activeMatchId)}
         />
       )}
 
-      {activeView === 'scorecard' && activeMatch && (
+      {activeView === 'scorecard' && !isLoadingData && activeMatch && (
         <ScorecardView
           match={activeMatch}
           deliveries={activeMatchDeliveries}
           players={players}
           onBack={() => handleNavigate('dashboard')}
-          onResumeScoring={() => setActiveView('live')}
+          onResumeScoring={() => activeMatchId && openLiveMatch(activeMatchId)}
         />
       )}
 
@@ -153,5 +329,13 @@ export default function App() {
         onClose={() => setSelectedPlayer(null)}
       />
     </LayoutShell>
+  );
+}
+
+export default function App() {
+  return (
+    <StorageErrorBoundary>
+      <AppContent />
+    </StorageErrorBoundary>
   );
 }

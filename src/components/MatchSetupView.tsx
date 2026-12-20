@@ -1,8 +1,9 @@
 import React, { useMemo, useState } from 'react';
 import { ArrowLeft, Check, Plus, Settings2 } from 'lucide-react';
 import type { Match, MatchConfig, MatchMode, MatchSide, Player, Team, TossDecision } from '../types/cricket';
-import { db, refreshMatchSummary } from '../db/database';
+import { db, getDatabaseErrorMessage, refreshMatchSummary } from '../db/database';
 import { generateId } from '../engine/scoring';
+import { clampInt } from '../utils/recovery';
 
 interface MatchSetupViewProps {
   teams: Team[];
@@ -125,6 +126,7 @@ export const MatchSetupView: React.FC<MatchSetupViewProps> = ({
   const quickAddCasualPlayer = async (side: 'A' | 'B') => {
     const raw = (side === 'A' ? quickAName : quickBName).trim();
     if (!raw) return;
+    setError('');
     const now = Date.now();
     const newP: Player = {
       id: generateId('p'),
@@ -136,13 +138,17 @@ export const MatchSetupView: React.FC<MatchSetupViewProps> = ({
       createdAt: now,
       updatedAt: now,
     };
-    await db.players.put(newP);
-    if (side === 'A') {
-      setCasualAPlayerIds((prev) => [...prev, newP.id]);
-      setQuickAName('');
-    } else {
-      setCasualBPlayerIds((prev) => [...prev, newP.id]);
-      setQuickBName('');
+    try {
+      await db.players.put(newP);
+      if (side === 'A') {
+        setCasualAPlayerIds((prev) => [...prev, newP.id]);
+        setQuickAName('');
+      } else {
+        setCasualBPlayerIds((prev) => [...prev, newP.id]);
+        setQuickBName('');
+      }
+    } catch (err) {
+      setError(getDatabaseErrorMessage(err, 'Failed to add player. Please try again.'));
     }
   };
 
@@ -176,10 +182,25 @@ export const MatchSetupView: React.FC<MatchSetupViewProps> = ({
       );
       return;
     }
-    if (oversPerInnings < 1 || ballsPerOver < 1) {
-      setError('Overs and balls per over must be at least 1.');
+    const safeOvers = clampInt(oversPerInnings, 1, 99, 10);
+    const safeBpo = clampInt(ballsPerOver, 1, 12, 6);
+    if (!Number.isInteger(oversPerInnings) || oversPerInnings < 1 || oversPerInnings > 99) {
+      setError('Overs per innings must be a whole number between 1 and 99.');
       return;
     }
+    if (!Number.isInteger(ballsPerOver) || ballsPerOver < 1 || ballsPerOver > 12) {
+      setError('Balls per over must be a whole number between 1 and 12.');
+      return;
+    }
+    if (maxOversPerBowler.trim()) {
+      const parsedCap = Number(maxOversPerBowler);
+      if (!Number.isInteger(parsedCap) || parsedCap < 1 || parsedCap > safeOvers) {
+        setError(`Max overs per bowler must be a whole number between 1 and ${safeOvers}.`);
+        return;
+      }
+    }
+    setOversPerInnings(safeOvers);
+    setBallsPerOver(safeBpo);
 
     const batSide = battingFirstIsA ? sideA : sideB;
     const bowlSide = battingFirstIsA ? sideB : sideA;
@@ -190,6 +211,7 @@ export const MatchSetupView: React.FC<MatchSetupViewProps> = ({
   };
 
   const handleStartMatch = async () => {
+    if (submitting) return;
     setError('');
     if (!resolvedSides.sideA || !resolvedSides.sideB || !battingFirstSide || !bowlingFirstSide) return;
     if (!strikerId) {
@@ -213,19 +235,28 @@ export const MatchSetupView: React.FC<MatchSetupViewProps> = ({
         resolvedSides.sideA.playerIds.length,
         resolvedSides.sideB.playerIds.length
       );
+      const safeOvers = clampInt(oversPerInnings, 1, 99, 10);
+      const safeBpo = clampInt(ballsPerOver, 1, 12, 6);
       const parsedBowlerCap = maxOversPerBowler.trim() ? Number(maxOversPerBowler) : undefined;
+      const safeBowlerCap =
+        parsedBowlerCap !== undefined && Number.isFinite(parsedBowlerCap) && parsedBowlerCap > 0
+          ? clampInt(parsedBowlerCap, 1, safeOvers, 1)
+          : undefined;
       const config: MatchConfig = {
         mode,
-        oversPerInnings: Math.max(1, Math.min(99, oversPerInnings)),
-        ballsPerOver: Math.max(1, Math.min(12, ballsPerOver)),
-        playersPerSide: mode === 'casual' ? maxPlayersOnPitch : Math.max(maxPlayersOnPitch, playersPerSide),
+        oversPerInnings: safeOvers,
+        ballsPerOver: safeBpo,
+        playersPerSide:
+          mode === 'casual'
+            ? maxPlayersOnPitch
+            : Math.max(maxPlayersOnPitch, clampInt(playersPerSide, 1, 15, 11)),
         lastManBatting,
-        widePenalty: Math.max(0, widePenalty),
-        noBallPenalty: Math.max(0, noBallPenalty),
+        widePenalty: clampInt(widePenalty, 0, 5, 1),
+        noBallPenalty: clampInt(noBallPenalty, 0, 5, 1),
         reballWides,
         reballNoBalls,
         freeHitOnNoBall,
-        maxOversPerBowler: parsedBowlerCap && parsedBowlerCap > 0 ? parsedBowlerCap : undefined,
+        maxOversPerBowler: safeBowlerCap,
       };
 
       const sideA: MatchSide =
@@ -266,9 +297,13 @@ export const MatchSetupView: React.FC<MatchSetupViewProps> = ({
         updatedAt: now,
       };
 
-      await db.matches.put(match);
-      await refreshMatchSummary(matchId);
+      await db.transaction('rw', [db.matches, db.deliveries], async () => {
+        await db.matches.put(match);
+        await refreshMatchSummary(matchId);
+      });
       onMatchCreated(matchId);
+    } catch (err) {
+      setError(getDatabaseErrorMessage(err, 'Could not start the match. Please try again.'));
     } finally {
       setSubmitting(false);
     }
@@ -605,7 +640,7 @@ export const MatchSetupView: React.FC<MatchSetupViewProps> = ({
                   min={1}
                   max={99}
                   value={oversPerInnings}
-                  onChange={(e) => setOversPerInnings(Number(e.target.value) || 1)}
+                  onChange={(e) => setOversPerInnings(clampInt(Number(e.target.value), 1, 99, 1))}
                   className="w-full min-h-[44px] px-3.5 rounded-xl bg-[#F4F6F5] dark:bg-[#0B110E] border border-[#DFE4E1] dark:border-[#23302A] text-sm font-mono-num"
                 />
               </div>
@@ -617,8 +652,9 @@ export const MatchSetupView: React.FC<MatchSetupViewProps> = ({
                   type="number"
                   min={1}
                   max={12}
+                  step={1}
                   value={ballsPerOver}
-                  onChange={(e) => setBallsPerOver(Number(e.target.value) || 6)}
+                  onChange={(e) => setBallsPerOver(clampInt(Number(e.target.value), 1, 12, 6))}
                   className="w-full min-h-[44px] px-3.5 rounded-xl bg-[#F4F6F5] dark:bg-[#0B110E] border border-[#DFE4E1] dark:border-[#23302A] text-sm font-mono-num"
                 />
               </div>
@@ -650,7 +686,7 @@ export const MatchSetupView: React.FC<MatchSetupViewProps> = ({
                       min={0}
                       max={5}
                       value={widePenalty}
-                      onChange={(e) => setWidePenalty(Number(e.target.value))}
+                      onChange={(e) => setWidePenalty(clampInt(Number(e.target.value), 0, 5, 0))}
                       className="w-full min-h-[40px] px-3 rounded-xl bg-[#F4F6F5] dark:bg-[#0B110E] border border-[#DFE4E1] dark:border-[#23302A] text-sm font-mono-num"
                     />
                   </div>
@@ -662,8 +698,9 @@ export const MatchSetupView: React.FC<MatchSetupViewProps> = ({
                       type="number"
                       min={0}
                       max={5}
+                      step={1}
                       value={noBallPenalty}
-                      onChange={(e) => setNoBallPenalty(Number(e.target.value))}
+                      onChange={(e) => setNoBallPenalty(clampInt(Number(e.target.value), 0, 5, 0))}
                       className="w-full min-h-[40px] px-3 rounded-xl bg-[#F4F6F5] dark:bg-[#0B110E] border border-[#DFE4E1] dark:border-[#23302A] text-sm font-mono-num"
                     />
                   </div>
@@ -675,8 +712,9 @@ export const MatchSetupView: React.FC<MatchSetupViewProps> = ({
                       type="number"
                       min={1}
                       max={15}
+                      step={1}
                       value={playersPerSide}
-                      onChange={(e) => setPlayersPerSide(Number(e.target.value) || 11)}
+                      onChange={(e) => setPlayersPerSide(clampInt(Number(e.target.value), 1, 15, 11))}
                       className="w-full min-h-[40px] px-3 rounded-xl bg-[#F4F6F5] dark:bg-[#0B110E] border border-[#DFE4E1] dark:border-[#23302A] text-sm font-mono-num"
                     />
                   </div>

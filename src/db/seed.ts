@@ -226,7 +226,6 @@ export async function loadSampleClubData(): Promise<void> {
     await db.teams.bulkPut(teams);
     await db.matches.put(match);
     await db.deliveries.bulkPut(deliveries);
+    await refreshMatchSummary(matchId);
   });
-
-  await refreshMatchSummary(matchId);
 }

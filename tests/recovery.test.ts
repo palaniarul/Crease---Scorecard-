@@ -1,0 +1,193 @@
+import { describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  clampInt,
+  formatRouteHash,
+  parseRouteFromHash,
+  parseStoredRoute,
+  resolveInitialRoute,
+  serializeStoredRoute,
+} from '../src/utils/recovery.ts';
+import {
+  clearStorageIssue,
+  getDatabaseErrorMessage,
+  subscribeStorageIssue,
+  type StorageIssue,
+} from '../src/db/database.ts';
+
+describe('clampInt', () => {
+  it('returns valid integer values within bounds', () => {
+    assert.equal(clampInt(10, 1, 99, 20), 10);
+    assert.equal(clampInt(1, 1, 12, 6), 1);
+    assert.equal(clampInt(12, 1, 12, 6), 12);
+  });
+
+  it('floors decimal numbers before clamping', () => {
+    assert.equal(clampInt(6.9, 1, 12, 6), 6);
+    assert.equal(clampInt(19.99, 1, 99, 20), 19);
+    assert.equal(clampInt(0.9, 1, 12, 6), 1);
+  });
+
+  it('clamps below min and above max', () => {
+    assert.equal(clampInt(-5, 1, 99, 20), 1);
+    assert.equal(clampInt(0, 1, 12, 6), 1);
+    assert.equal(clampInt(150, 1, 99, 20), 99);
+    assert.equal(clampInt(25, 1, 12, 6), 12);
+  });
+
+  it('returns fallback for NaN and non-finite numbers', () => {
+    assert.equal(clampInt(Number.NaN, 1, 99, 20), 20);
+    assert.equal(clampInt(Number.POSITIVE_INFINITY, 1, 12, 6), 6);
+    assert.equal(clampInt(Number.NEGATIVE_INFINITY, 1, 12, 6), 6);
+  });
+});
+
+describe('Route hash formatting and parsing', () => {
+  it('formats simple and match routes accurately', () => {
+    assert.equal(formatRouteHash('dashboard', null), '#/');
+    assert.equal(formatRouteHash('dashboard', 'match-1'), '#/');
+    assert.equal(formatRouteHash('players', null), '#/players');
+    assert.equal(formatRouteHash('new-match', null), '#/new-match');
+    assert.equal(formatRouteHash('live', 'match-42'), '#/live/match-42');
+    assert.equal(formatRouteHash('scorecard', 'match 1/a'), '#/scorecard/match%201%2Fa');
+    assert.equal(formatRouteHash('live', null), '#/live');
+  });
+
+  it('parses valid simple and match hashes', () => {
+    assert.deepEqual(parseRouteFromHash('#/players'), { view: 'players', matchId: null });
+    assert.deepEqual(parseRouteFromHash('#/teams'), { view: 'teams', matchId: null });
+    assert.deepEqual(parseRouteFromHash('#/stats'), { view: 'stats', matchId: null });
+    assert.deepEqual(parseRouteFromHash('#/data'), { view: 'data', matchId: null });
+    assert.deepEqual(parseRouteFromHash('#/new-match'), { view: 'new-match', matchId: null });
+    assert.deepEqual(parseRouteFromHash('#/live/match-42'), { view: 'live', matchId: 'match-42' });
+    assert.deepEqual(parseRouteFromHash('#/scorecard/match%201%2Fa'), {
+      view: 'scorecard',
+      matchId: 'match 1/a',
+    });
+  });
+
+  it('returns null for empty, root, unknown, missing-id, or malformed hashes', () => {
+    assert.equal(parseRouteFromHash(''), null);
+    assert.equal(parseRouteFromHash('#'), null);
+    assert.equal(parseRouteFromHash('#/'), null);
+    assert.equal(parseRouteFromHash('#/unknown'), null);
+    assert.equal(parseRouteFromHash('#/live'), null);
+    assert.equal(parseRouteFromHash('#/live/'), null);
+    assert.equal(parseRouteFromHash('#/scorecard'), null);
+    assert.equal(parseRouteFromHash('#/live/%E0%A4%A'), null);
+  });
+});
+
+describe('Stored route serialization and parsing', () => {
+  it('round-trips valid simple and match routes', () => {
+    assert.deepEqual(parseStoredRoute(serializeStoredRoute('players', null)), {
+      view: 'players',
+      matchId: null,
+    });
+    assert.deepEqual(parseStoredRoute(serializeStoredRoute('live', 'm-123')), {
+      view: 'live',
+      matchId: 'm-123',
+    });
+    assert.deepEqual(parseStoredRoute(serializeStoredRoute('scorecard', 'm-456')), {
+      view: 'scorecard',
+      matchId: 'm-456',
+    });
+  });
+
+  it('normalizes match views without matchId to dashboard when serialized', () => {
+    assert.deepEqual(parseStoredRoute(serializeStoredRoute('live', null)), {
+      view: 'dashboard',
+      matchId: null,
+    });
+  });
+
+  it('rejects null, corrupt JSON, wrong shapes, and empty matchIds', () => {
+    assert.equal(parseStoredRoute(null), null);
+    assert.equal(parseStoredRoute('{not valid json'), null);
+    assert.equal(parseStoredRoute('null'), null);
+    assert.equal(parseStoredRoute('[]'), null);
+    assert.equal(parseStoredRoute(JSON.stringify({ view: 'unknown' })), null);
+    assert.equal(parseStoredRoute(JSON.stringify({ view: 'live', matchId: '' })), null);
+    assert.equal(parseStoredRoute(JSON.stringify({ view: 'live', matchId: '   ' })), null);
+    assert.equal(parseStoredRoute(JSON.stringify({ view: 'scorecard' })), null);
+  });
+});
+
+describe('resolveInitialRoute', () => {
+  it('prioritizes valid hash over stored route', () => {
+    const stored = serializeStoredRoute('live', 'stored-match');
+    assert.deepEqual(resolveInitialRoute('#/scorecard/hash-match', stored), {
+      view: 'scorecard',
+      matchId: 'hash-match',
+    });
+  });
+
+  it('respects explicit #/ root hash over stored route', () => {
+    const stored = serializeStoredRoute('live', 'stored-match');
+    assert.deepEqual(resolveInitialRoute('#/', stored), {
+      view: 'dashboard',
+      matchId: null,
+    });
+  });
+
+  it('falls back to localStorage when hash is empty', () => {
+    const stored = serializeStoredRoute('live', 'stored-match');
+    assert.deepEqual(resolveInitialRoute('', stored), {
+      view: 'live',
+      matchId: 'stored-match',
+    });
+  });
+
+  it('defaults to dashboard when both hash and stored route are absent or invalid', () => {
+    assert.deepEqual(resolveInitialRoute('', null), { view: 'dashboard', matchId: null });
+    assert.deepEqual(resolveInitialRoute('#/unknown', '{bad-json'), {
+      view: 'dashboard',
+      matchId: null,
+    });
+  });
+});
+
+describe('Database error messaging and storage issue subscriptions', () => {
+  it('maps known IndexedDB/Dexie error names to clear user messages', () => {
+    assert.match(
+      getDatabaseErrorMessage({ name: 'QuotaExceededError' }),
+      /storage is full/i
+    );
+    assert.match(
+      getDatabaseErrorMessage({ name: 'VersionError' }),
+      /newer database version/i
+    );
+    assert.match(
+      getDatabaseErrorMessage({ name: 'DatabaseClosedError' }),
+      /database was closed/i
+    );
+    assert.match(
+      getDatabaseErrorMessage({ name: 'InvalidStateError' }),
+      /database was closed/i
+    );
+    assert.match(
+      getDatabaseErrorMessage({ name: 'OpenFailedError' }),
+      /could not be opened/i
+    );
+  });
+
+  it('returns fallback for unknown error values', () => {
+    assert.equal(getDatabaseErrorMessage(new Error('boom'), 'Fallback msg'), 'Fallback msg');
+    assert.equal(getDatabaseErrorMessage(null, 'Custom fallback'), 'Custom fallback');
+  });
+
+  it('delivers initial null storage issue, handles clear, and unsubscribes cleanly', () => {
+    const received: Array<StorageIssue | null> = [];
+    const unsubscribe = subscribeStorageIssue((issue) => {
+      received.push(issue);
+    });
+
+    assert.deepEqual(received, [null]);
+    clearStorageIssue();
+    assert.deepEqual(received, [null, null]);
+
+    unsubscribe();
+    clearStorageIssue();
+    assert.equal(received.length, 2);
+  });
+});

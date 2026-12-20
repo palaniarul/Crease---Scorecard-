@@ -9,6 +9,55 @@ export interface AppSetting {
   value: string;
 }
 
+export interface StorageIssue {
+  type: 'blocked' | 'versionchange' | 'open-error';
+  message: string;
+}
+
+const storageIssueListeners = new Set<(issue: StorageIssue | null) => void>();
+let currentStorageIssue: StorageIssue | null = null;
+
+function emitStorageIssue(issue: StorageIssue | null): void {
+  currentStorageIssue = issue;
+  for (const listener of storageIssueListeners) {
+    listener(issue);
+  }
+}
+
+export function subscribeStorageIssue(listener: (issue: StorageIssue | null) => void): () => void {
+  storageIssueListeners.add(listener);
+  listener(currentStorageIssue);
+  return () => {
+    storageIssueListeners.delete(listener);
+  };
+}
+
+export function clearStorageIssue(): void {
+  emitStorageIssue(null);
+}
+
+export function getDatabaseErrorMessage(
+  error: unknown,
+  fallback = 'Could not save to local storage. Please try again.'
+): string {
+  if (error && typeof error === 'object' && 'name' in error) {
+    const name = String((error as { name: unknown }).name);
+    if (name === 'QuotaExceededError') {
+      return 'Device storage is full. Export a backup or delete old matches.';
+    }
+    if (name === 'VersionError') {
+      return 'A newer database version is stored on this device. Please reload the app.';
+    }
+    if (name === 'DatabaseClosedError' || name === 'InvalidStateError') {
+      return 'Local database was closed. Please reload the app.';
+    }
+    if (name === 'OpenFailedError') {
+      return 'Local database could not be opened. Check browser storage settings and reload.';
+    }
+  }
+  return fallback;
+}
+
 class CreaseDatabase extends Dexie {
   players!: Table<Player, string>;
   teams!: Table<Team, string>;
@@ -51,10 +100,51 @@ class CreaseDatabase extends Dexie {
             if (!t.updatedAt) t.updatedAt = t.createdAt || now;
           });
       });
+
+    this.on('blocked', () => {
+      emitStorageIssue({
+        type: 'blocked',
+        message: 'Local database update is blocked by another open Crease tab. Close other tabs and reload.',
+      });
+    });
+
+    this.on('versionchange', () => {
+      this.close();
+      emitStorageIssue({
+        type: 'versionchange',
+        message: 'Local database was updated in another tab. Reload this page to continue safely.',
+      });
+    });
   }
 }
 
 export const db = new CreaseDatabase();
+
+if (typeof indexedDB !== 'undefined') {
+  db.open().catch((err) => {
+    emitStorageIssue({
+      type: 'open-error',
+      message: getDatabaseErrorMessage(
+        err,
+        'Local storage is unavailable in this browser session. Check private browsing or storage permissions.'
+      ),
+    });
+  });
+}
+
+/**
+ * Allocates the next monotonic sequence number for a match from IndexedDB.
+ * Call inside a `db.transaction('rw', [db.matches, db.deliveries], ...)` block
+ * to avoid duplicate sequences from rapid double-taps or stale React props.
+ */
+export async function getNextMatchDeliverySequence(matchId: string): Promise<number> {
+  const existing = await db.deliveries
+    .where('matchId')
+    .equals(matchId)
+    .toArray();
+  const maxSeq = existing.reduce((max, d) => Math.max(max, d.sequence), 0);
+  return maxSeq + 1;
+}
 
 export async function refreshMatchSummary(matchId: string): Promise<Match | undefined> {
   const match = await db.matches.get(matchId);
