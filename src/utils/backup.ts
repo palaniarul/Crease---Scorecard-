@@ -1107,40 +1107,86 @@ export function buildRestorePlan(
     }
   }
 
-  // Incoming deliveries referencing local-only matches (valid only in merge mode)
+  const deletedMatchIds = new Set(matchIdsToDeleteDeliveries);
+
+  // Incoming deliveries referencing local-only matches (strict batch-level pure-append semantics)
   for (const [matchId, incomingStream] of incomingDeliveriesByMatch.entries()) {
     if (handledMatchIds.has(matchId)) continue;
     const localStream = localDeliveriesByMatch.get(matchId) ?? [];
     const localSequences = new Map(localStream.map((d) => [d.sequence, d]));
-    let matchTouched = false;
+    const maxLocalSequence = localStream.reduce((max, d) => Math.max(max, d.sequence), 0);
 
+    let batchConflictError: string | null = null;
     for (const d of incomingStream) {
       const localById = existingDeliveriesById.get(d.id);
-      const localBySeq = localSequences.get(d.sequence);
-
+      if (localById && localById.matchId !== d.matchId) {
+        batchConflictError =
+          `Delivery "${d.id}" in match "${d.matchId}" conflicts with an existing delivery ` +
+          `belonging to match "${localById.matchId}". Restore aborted to protect both matches.`;
+        break;
+      }
       if (localById) {
-        conflictingDeliveries += 1;
-        if (localById.matchId !== d.matchId) {
-          deliveriesSkipped += 1;
-        } else if (shouldTakeIncoming(d.timestamp, localById.timestamp, policy)) {
-          deliveriesToPut.push(d);
-          matchTouched = true;
-        } else {
-          deliveriesSkipped += 1;
-        }
-      } else if (localBySeq) {
-        // Avoid concatenating divergent delivery streams with overlapping sequence numbers
-        conflictingDeliveries += 1;
-        deliveriesSkipped += 1;
-      } else {
-        newDeliveries += 1;
-        deliveriesToPut.push(d);
-        matchTouched = true;
+        batchConflictError =
+          `Delivery "${d.id}" targets local-only match "${matchId}" and attempts to update an existing ` +
+          `historical delivery without including the parent match record.`;
+        break;
+      }
+      const localBySeq = localSequences.get(d.sequence);
+      if (localBySeq) {
+        batchConflictError =
+          `Delivery "${d.id}" (sequence ${d.sequence}) overlaps an existing delivery "${localBySeq.id}" ` +
+          `in local-only match "${matchId}". Include the full match record to resolve the conflict safely.`;
+        break;
+      }
+      if (d.sequence <= maxLocalSequence) {
+        batchConflictError =
+          `Delivery "${d.id}" (sequence ${d.sequence}) would backfill history before existing sequence ` +
+          `${maxLocalSequence} in local-only match "${matchId}". Include the full match record to restore safely.`;
+        break;
       }
     }
 
-    if (matchTouched) {
-      matchIdsToRefresh.add(matchId);
+    if (batchConflictError) {
+      if (policy === 'skip') {
+        conflictingDeliveries += incomingStream.length;
+        deliveriesSkipped += incomingStream.length;
+        continue;
+      }
+      return {
+        valid: false,
+        error: batchConflictError,
+        playersToPut: [],
+        teamsToPut: [],
+        matchesToPut: [],
+        deliveriesToPut: [],
+        matchIdsToDeleteDeliveries: [],
+        matchIdsToRefresh: [],
+        preview: emptyPreview,
+      };
+    }
+
+    newDeliveries += incomingStream.length;
+    deliveriesToPut.push(...incomingStream);
+    matchIdsToRefresh.add(matchId);
+  }
+
+  // Scenario A pre-flight check: ensure no delivery write steals an ID from another retained local match
+  for (const d of deliveriesToPut) {
+    const localById = existingDeliveriesById.get(d.id);
+    if (localById && localById.matchId !== d.matchId && !deletedMatchIds.has(localById.matchId)) {
+      return {
+        valid: false,
+        error:
+          `Delivery "${d.id}" in match "${d.matchId}" conflicts with an existing delivery ` +
+          `belonging to match "${localById.matchId}". Restore aborted to protect both matches.`,
+        playersToPut: [],
+        teamsToPut: [],
+        matchesToPut: [],
+        deliveriesToPut: [],
+        matchIdsToDeleteDeliveries: [],
+        matchIdsToRefresh: [],
+        preview: emptyPreview,
+      };
     }
   }
 

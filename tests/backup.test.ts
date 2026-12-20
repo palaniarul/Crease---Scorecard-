@@ -429,14 +429,130 @@ describe('B2.4, B3.1, B3.2 — Conflict policies, atomic delivery streams, and s
     assert.equal(plan.preview.deliveriesSkipped, 2);
   });
 
-  it('prevents sequence and cross-match id collisions for deliveries targeting local-only matches', () => {
+  it('rejects incoming winning match when its delivery ID collides with an unrelated local match (A1)', () => {
     const local = {
       players: [],
       teams: [],
-      matches: [makeMatch('local_m1', 5000), makeMatch('local_m2', 5000)],
+      matches: [makeMatch('m_target', 1000), makeMatch('m_other', 2000)],
+      deliveries: [
+        makeDelivery('d_old_1', 'm_target', 1, 1, 1000),
+        makeDelivery('d_shared', 'm_other', 1, 6, 2000),
+      ],
+    };
+
+    const incoming = makeValidBackup({
+      players: [],
+      teams: [],
+      matches: [makeMatch('m_target', 5000)], // newer than local m_target
+      deliveries: [
+        makeDelivery('d_shared', 'm_target', 1, 4, 5000),
+        makeDelivery('d_new_2', 'm_target', 2, 2, 5001),
+      ],
+    });
+
+    const plan = buildRestorePlan(incoming, local, 'merge', 'newest');
+    assert.equal(plan.valid, false);
+    assert.match(plan.error ?? '', /d_shared/);
+    assert.match(plan.error ?? '', /m_target/);
+    assert.match(plan.error ?? '', /m_other/);
+    assert.deepEqual(plan.playersToPut, []);
+    assert.deepEqual(plan.teamsToPut, []);
+    assert.deepEqual(plan.matchesToPut, []);
+    assert.deepEqual(plan.deliveriesToPut, []);
+    assert.deepEqual(plan.matchIdsToDeleteDeliveries, []);
+    assert.deepEqual(plan.matchIdsToRefresh, []);
+  });
+
+  it('rejects new incoming match when its delivery ID collides with an unrelated local match (A2)', () => {
+    const local = {
+      players: [],
+      teams: [],
+      matches: [makeMatch('m_other', 2000)],
+      deliveries: [makeDelivery('d_shared', 'm_other', 1, 6, 2000)],
+    };
+
+    const incoming = makeValidBackup({
+      players: [],
+      teams: [],
+      matches: [makeMatch('m_brand_new', 5000)],
+      deliveries: [makeDelivery('d_shared', 'm_brand_new', 1, 4, 5000)],
+    });
+
+    const plan = buildRestorePlan(incoming, local, 'merge', 'newest');
+    assert.equal(plan.valid, false);
+    assert.match(plan.error ?? '', /d_shared/);
+    assert.match(plan.error ?? '', /m_brand_new/);
+    assert.match(plan.error ?? '', /m_other/);
+    assert.deepEqual(plan.deliveriesToPut, []);
+    assert.deepEqual(plan.matchesToPut, []);
+    assert.deepEqual(plan.matchIdsToDeleteDeliveries, []);
+    assert.deepEqual(plan.matchIdsToRefresh, []);
+  });
+
+  it('rejects overwrite when incoming match wins but another local match retains the conflicting delivery (A3)', () => {
+    const local = {
+      players: [],
+      teams: [],
+      matches: [makeMatch('m_target', 3000), makeMatch('m_retained', 4000)],
+      deliveries: [
+        makeDelivery('d_target_old', 'm_target', 1, 1, 3000),
+        makeDelivery('d_shared', 'm_retained', 1, 2, 4000),
+      ],
+    };
+
+    const incoming = makeValidBackup({
+      players: [],
+      teams: [],
+      matches: [makeMatch('m_target', 1000)], // wins under overwrite
+      deliveries: [makeDelivery('d_shared', 'm_target', 1, 4, 1000)],
+    });
+
+    const plan = buildRestorePlan(incoming, local, 'merge', 'overwrite');
+    assert.equal(plan.valid, false);
+    assert.match(plan.error ?? '', /d_shared/);
+    assert.match(plan.error ?? '', /m_target/);
+    assert.match(plan.error ?? '', /m_retained/);
+    assert.deepEqual(plan.matchesToPut, []);
+    assert.deepEqual(plan.deliveriesToPut, []);
+    assert.deepEqual(plan.matchIdsToDeleteDeliveries, []);
+    assert.deepEqual(plan.matchIdsToRefresh, []);
+  });
+
+  it('allows safe handoff when both old and new owning match streams are replaced (A4)', () => {
+    const local = {
+      players: [],
+      teams: [],
+      matches: [makeMatch('m_old_owner', 1000), makeMatch('m_new_owner', 1000)],
+      deliveries: [
+        makeDelivery('d_moved', 'm_old_owner', 1, 1, 1000),
+        makeDelivery('d_new_old', 'm_new_owner', 1, 2, 1000),
+      ],
+    };
+
+    const incoming = makeValidBackup({
+      players: [],
+      teams: [],
+      matches: [makeMatch('m_old_owner', 5000), makeMatch('m_new_owner', 5000)],
+      deliveries: [
+        makeDelivery('d_old_replacement', 'm_old_owner', 1, 0, 5000),
+        makeDelivery('d_moved', 'm_new_owner', 1, 6, 5000),
+      ],
+    });
+
+    const plan = buildRestorePlan(incoming, local, 'merge', 'newest');
+    assert.equal(plan.valid, true);
+    assert.deepEqual(plan.matchIdsToDeleteDeliveries.sort(), ['m_new_owner', 'm_old_owner']);
+    assert.deepEqual(plan.deliveriesToPut.map((d) => d.id).sort(), ['d_moved', 'd_old_replacement']);
+  });
+
+  it('rejects divergent local-only delivery stream with overlapping sequence (B5)', () => {
+    const local = {
+      players: [],
+      teams: [],
+      matches: [makeMatch('local_m1', 5000)],
       deliveries: [
         makeDelivery('d_seq1', 'local_m1', 1, 4, 1000),
-        makeDelivery('d_other_match', 'local_m2', 1, 6, 1000),
+        makeDelivery('d_seq2', 'local_m1', 2, 1, 1001),
       ],
     };
 
@@ -445,17 +561,106 @@ describe('B2.4, B3.1, B3.2 — Conflict policies, atomic delivery streams, and s
       teams: [],
       matches: [],
       deliveries: [
-        makeDelivery('d_different_id_same_seq', 'local_m1', 1, 2, 9000), // overlaps seq 1
-        makeDelivery('d_other_match', 'local_m1', 2, 1, 9000), // belongs to local_m2!
-        makeDelivery('d_new_seq3', 'local_m1', 3, 2, 9000), // clean new sequence
+        makeDelivery('d_diff_id_seq1', 'local_m1', 1, 6, 9000),
+        makeDelivery('d_new_seq3', 'local_m1', 3, 2, 9001),
+        makeDelivery('d_new_seq4', 'local_m1', 4, 0, 9002),
       ],
     });
 
+    const plan = buildRestorePlan(incoming, local, 'merge', 'newest');
+    assert.equal(plan.valid, false);
+    assert.match(plan.error ?? '', /local_m1/);
+    assert.match(plan.error ?? '', /sequence 1/);
+    assert.deepEqual(plan.deliveriesToPut, []);
+    assert.deepEqual(plan.matchIdsToRefresh, []);
+  });
+
+  it('rejects same-ID historical delivery update on local-only match even if sequence changes to collide (B6)', () => {
+    const local = {
+      players: [],
+      teams: [],
+      matches: [makeMatch('local_m1', 5000)],
+      deliveries: [
+        makeDelivery('d1', 'local_m1', 1, 4, 1000),
+        makeDelivery('d2', 'local_m1', 2, 1, 1001),
+      ],
+    };
+
+    const incoming = makeValidBackup({
+      players: [],
+      teams: [],
+      matches: [],
+      deliveries: [makeDelivery('d1', 'local_m1', 2, 6, 9000)],
+    });
+
     const plan = buildRestorePlan(incoming, local, 'merge', 'overwrite');
+    assert.equal(plan.valid, false);
+    assert.match(plan.error ?? '', /d1/);
+    assert.match(plan.error ?? '', /local_m1/);
+    assert.deepEqual(plan.deliveriesToPut, []);
+    assert.deepEqual(plan.matchIdsToRefresh, []);
+  });
+
+  it('allows pure append to a local-only match with no ID or sequence collisions (B7)', () => {
+    const local = {
+      players: [],
+      teams: [],
+      matches: [makeMatch('local_m1', 5000)],
+      deliveries: [
+        makeDelivery('d_seq1', 'local_m1', 1, 4, 1000),
+        makeDelivery('d_seq2', 'local_m1', 2, 1, 1001),
+      ],
+    };
+
+    const incoming = makeValidBackup({
+      players: [],
+      teams: [],
+      matches: [],
+      deliveries: [
+        makeDelivery('d_new_seq3', 'local_m1', 3, 2, 9000),
+        makeDelivery('d_new_seq4', 'local_m1', 4, 6, 9001),
+      ],
+    });
+
+    const plan = buildRestorePlan(incoming, local, 'merge', 'newest');
     assert.equal(plan.valid, true);
-    assert.deepEqual(plan.deliveriesToPut.map((d) => d.id), ['d_new_seq3']);
-    assert.equal(plan.preview.deliveriesSkipped, 2);
+    assert.deepEqual(plan.deliveriesToPut.map((d) => d.id), ['d_new_seq3', 'd_new_seq4']);
+    assert.equal(plan.preview.newDeliveries, 2);
+    assert.equal(plan.preview.conflictingDeliveries, 0);
+    assert.equal(plan.preview.deliveriesSkipped, 0);
     assert.deepEqual(plan.matchIdsToRefresh, ['local_m1']);
+  });
+
+  it('skips the entire conflicting local-only batch under skip policy without partial insertion (B8)', () => {
+    const local = {
+      players: [],
+      teams: [],
+      matches: [makeMatch('local_m1', 5000)],
+      deliveries: [
+        makeDelivery('d_seq1', 'local_m1', 1, 4, 1000),
+        makeDelivery('d_seq2', 'local_m1', 2, 1, 1001),
+      ],
+    };
+
+    const incoming = makeValidBackup({
+      players: [],
+      teams: [],
+      matches: [],
+      deliveries: [
+        makeDelivery('d_diff_id_seq1', 'local_m1', 1, 6, 9000), // conflicts on seq 1
+        makeDelivery('d_new_seq3', 'local_m1', 3, 2, 9001), // would be valid alone, must be skipped with batch!
+        makeDelivery('d_new_seq4', 'local_m1', 4, 0, 9002), // must be skipped with batch!
+      ],
+    });
+
+    const plan = buildRestorePlan(incoming, local, 'merge', 'skip');
+    assert.equal(plan.valid, true);
+    assert.deepEqual(plan.deliveriesToPut, []);
+    assert.deepEqual(plan.matchIdsToRefresh, []);
+    assert.equal(plan.preview.newDeliveries, 0);
+    assert.equal(plan.preview.conflictingDeliveries, 3);
+    assert.equal(plan.preview.deliveriesSkipped, 3);
+    assert.equal(plan.preview.deliveriesToWrite, 0);
   });
 
   it('preserves abandoned match status and computes accurate summary from deliveries', () => {
