@@ -7,6 +7,7 @@ interface ConfirmModalProps {
   confirmLabel?: string;
   cancelLabel?: string;
   destructive?: boolean;
+  busy?: boolean;
   onConfirm: () => void;
   onCancel: () => void;
 }
@@ -18,6 +19,7 @@ export const ConfirmModal: React.FC<ConfirmModalProps> = ({
   confirmLabel = 'Confirm',
   cancelLabel = 'Cancel',
   destructive = false,
+  busy = false,
   onConfirm,
   onCancel,
 }) => {
@@ -29,7 +31,9 @@ export const ConfirmModal: React.FC<ConfirmModalProps> = ({
       role="dialog"
       aria-modal="true"
       aria-labelledby="confirm-modal-title"
-      onClick={onCancel}
+      onClick={() => {
+        if (!busy) onCancel();
+      }}
     >
       <div
         className="w-full sm:max-w-md rounded-t-3xl sm:rounded-2xl bg-white dark:bg-[#131B17] border border-[#DFE4E1] dark:border-[#23302A] p-6 pb-8 sm:pb-6 shadow-2xl"
@@ -48,15 +52,21 @@ export const ConfirmModal: React.FC<ConfirmModalProps> = ({
         <div className="mt-6 flex flex-col-reverse sm:flex-row sm:justify-end gap-2.5">
           <button
             type="button"
-            onClick={onCancel}
-            className="min-h-[44px] px-5 py-2.5 rounded-xl border border-[#DFE4E1] dark:border-[#23302A] text-sm font-medium text-[#111815] dark:text-[#F1F5F3] hover:bg-[#F4F6F5] dark:hover:bg-[#1A2520] transition-colors whitespace-nowrap"
+            disabled={busy}
+            onClick={() => {
+              if (!busy) onCancel();
+            }}
+            className="min-h-[44px] px-5 py-2.5 rounded-xl border border-[#DFE4E1] dark:border-[#23302A] text-sm font-medium text-[#111815] dark:text-[#F1F5F3] hover:bg-[#F4F6F5] dark:hover:bg-[#1A2520] transition-colors whitespace-nowrap disabled:opacity-60 disabled:cursor-not-allowed"
           >
             {cancelLabel}
           </button>
           <button
             type="button"
-            onClick={onConfirm}
-            className={`min-h-[44px] px-5 py-2.5 rounded-xl text-sm font-semibold text-white transition-colors whitespace-nowrap ${
+            disabled={busy}
+            onClick={() => {
+              if (!busy) onConfirm();
+            }}
+            className={`min-h-[44px] px-5 py-2.5 rounded-xl text-sm font-semibold text-white transition-colors whitespace-nowrap disabled:opacity-60 disabled:cursor-not-allowed ${
               destructive
                 ? 'bg-[#C02E2E] hover:bg-[#A62525] dark:bg-[#D14343] dark:hover:bg-[#B93535]'
                 : 'bg-[#0E6B47] hover:bg-[#0A5739] dark:bg-[#22A06B] dark:hover:bg-[#1B8A5B]'

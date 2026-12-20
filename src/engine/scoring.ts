@@ -448,7 +448,8 @@ export function computeInnings(
       activePartnership.batter2Id = nonStrikerId;
     }
 
-    if (event.bowlerId) {
+    const isRetirementOnly = isNonDeliveryMatchEvent(event);
+    if (!isRetirementOnly && event.bowlerId) {
       currentBowlerId = event.bowlerId;
       awaitingNewBowler = false;
     }
@@ -457,7 +458,6 @@ export function computeInnings(
     overCompletedFlag = false;
 
     const strikerStats = ensureBatter(strikerId);
-    const isRetirementOnly = isNonDeliveryMatchEvent(event);
     const bowlerStats = !isRetirementOnly ? ensureBowler(currentBowlerId) : null;
 
     const legal = isLegalDelivery(event, config);

@@ -1,7 +1,9 @@
 import type {
   ComputedDelivery,
+  DeliveryEvent,
   DismissalType,
   ExtraType,
+  MatchStatus,
   OverSummary,
   WicketInfo,
 } from '../types/cricket';
@@ -261,3 +263,134 @@ export function getOverBowlerNames(
 
   return names.length > 0 ? names.join(' / ') : 'Bowler';
 }
+
+// ============================================================
+// Phase 4B — Edit Ball Normalization, Safety & Sheet Gating
+// ============================================================
+
+export const MAX_EDIT_RUNS = 6;
+
+export type RecordDeliveryOutcome = 'saved' | 'blocked' | 'failed';
+
+export function shouldCloseSheetAfterSave(outcome: RecordDeliveryOutcome): boolean {
+  return outcome === 'saved';
+}
+
+export function isMatchWritable(status: MatchStatus): boolean {
+  return status !== 'abandoned';
+}
+
+export function clampEditRuns(raw: number | string, maxRuns = MAX_EDIT_RUNS): number {
+  return clampWicketRuns(raw, maxRuns);
+}
+
+/**
+ * Strips computed/derived display properties (such as `isFreeHit`) before storing
+ * a `DeliveryEvent` back into IndexedDB.
+ */
+export function stripDerivedDeliveryFields(event: DeliveryEvent): DeliveryEvent {
+  const { isFreeHit: _derivedFreeHit, ...raw } = event;
+  return raw;
+}
+
+/**
+ * Validates and normalizes an edited delivery event without changing the documented
+ * no-ball model or silently discarding valid runs.
+ */
+export function normalizeEditedDelivery(
+  event: DeliveryEvent
+): { ok: true; event: DeliveryEvent } | { ok: false; error: string } {
+  const clean = stripDerivedDeliveryFields(event);
+
+  if (!Number.isFinite(clean.batRuns) || !Number.isInteger(clean.batRuns)) {
+    return { ok: false, error: 'Bat runs must be a whole number.' };
+  }
+  if (!Number.isFinite(clean.extraRuns) || !Number.isInteger(clean.extraRuns)) {
+    return { ok: false, error: 'Extra runs must be a whole number.' };
+  }
+  if (clean.batRuns < 0 || clean.batRuns > MAX_EDIT_RUNS) {
+    return { ok: false, error: `Bat runs must be between 0 and ${MAX_EDIT_RUNS}.` };
+  }
+  if (clean.extraRuns < 0 || clean.extraRuns > MAX_EDIT_RUNS) {
+    return { ok: false, error: `Extra runs must be between 0 and ${MAX_EDIT_RUNS}.` };
+  }
+
+  switch (clean.extraType) {
+    case undefined: {
+      if (clean.extraRuns > 0) {
+        return { ok: false, error: 'Extra runs must be 0 when Extra type is None.' };
+      }
+      return { ok: true, event: { ...clean, extraType: undefined, extraRuns: 0 } };
+    }
+    case 'wide': {
+      if (clean.batRuns > 0) {
+        return { ok: false, error: 'Bat runs must be 0 on a wide delivery.' };
+      }
+      return { ok: true, event: { ...clean, batRuns: 0 } };
+    }
+    case 'bye':
+    case 'leg-bye': {
+      if (clean.batRuns > 0) {
+        return {
+          ok: false,
+          error: `Bat runs must be 0 on a ${clean.extraType.replace('-', ' ')} delivery.`,
+        };
+      }
+      if (clean.extraRuns < 1) {
+        return {
+          ok: false,
+          error: `A ${clean.extraType.replace('-', ' ')} must record at least 1 extra run.`,
+        };
+      }
+      return { ok: true, event: { ...clean, batRuns: 0 } };
+    }
+    case 'no-ball': {
+      if (clean.batRuns > 0 && clean.extraRuns > 0) {
+        return {
+          ok: false,
+          error:
+            'On a no-ball, enter either bat runs or running bye extra runs, not both at once.',
+        };
+      }
+      return { ok: true, event: clean };
+    }
+  }
+}
+
+/**
+ * Adjusts Edit Ball form state cleanly when changing `extraType` so invalid leftover
+ * fields are cleared without discarding valid no-ball runs.
+ */
+export function applyEditExtraTypeChange(
+  prev: DeliveryEvent,
+  nextExtraType: ExtraType | undefined
+): DeliveryEvent {
+  const base = stripDerivedDeliveryFields(prev);
+  if (!nextExtraType) {
+    return { ...base, extraType: undefined, extraRuns: 0 };
+  }
+  if (nextExtraType === 'wide') {
+    return { ...base, extraType: 'wide', batRuns: 0 };
+  }
+  if (nextExtraType === 'bye' || nextExtraType === 'leg-bye') {
+    return {
+      ...base,
+      extraType: nextExtraType,
+      batRuns: 0,
+      extraRuns: base.extraRuns >= 1 ? base.extraRuns : 1,
+    };
+  }
+  // No-ball: preserve whichever valid run field is already present without discarding it.
+  return { ...base, extraType: 'no-ball' };
+}
+
+export function getInitialInningsBreakSelection(
+  battingPlayerIds: string[],
+  bowlingPlayerIds: string[]
+): { strikerId: string; nonStrikerId: string; bowlerId: string } {
+  const strikerId = battingPlayerIds[0] || '';
+  const nonStrikerId = battingPlayerIds.find((id) => id && id !== strikerId) || '';
+  const bowlerId = bowlingPlayerIds[0] || '';
+  return { strikerId, nonStrikerId, bowlerId };
+}
+

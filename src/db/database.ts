@@ -219,8 +219,23 @@ export async function refreshMatchSummary(
     }
   }
 
+  let inningsMeta = match.inningsMeta;
+  if (match.inningsMeta[2]) {
+    const syncedTarget = inn1.totalRuns + 1;
+    if (match.inningsMeta[2].target !== syncedTarget) {
+      inningsMeta = {
+        ...match.inningsMeta,
+        2: {
+          ...match.inningsMeta[2],
+          target: syncedTarget,
+        },
+      };
+    }
+  }
+
   const updated: Match = {
     ...match,
+    inningsMeta,
     status,
     result,
     summary,
