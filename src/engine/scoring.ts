@@ -15,6 +15,7 @@ import type {
   OverSummary,
   Partnership,
   PlayerCareerStats,
+  WicketInfo,
 } from '../types/cricket';
 
 export const DISMISSAL_LABELS: Record<DismissalType, string> = {
@@ -41,6 +42,27 @@ const BOWLER_CREDITED_DISMISSALS = new Set<DismissalType>([
 ]);
 
 const NON_WICKET_RETIREMENTS = new Set<DismissalType>(['retired-hurt']);
+
+/** Match events that occur between/outside deliveries rather than off a bowled ball. */
+export const NON_DELIVERY_MATCH_EVENTS = new Set<DismissalType>([
+  'retired-hurt',
+  'retired-out',
+  'timed-out',
+]);
+
+/** Valid delivery dismissals allowed on a free-hit ball under standard cricket laws. */
+export const FREE_HIT_ALLOWED_DISMISSALS = new Set<DismissalType>([
+  'run-out',
+  'obstructing-field',
+]);
+
+export function isNonDeliveryMatchEvent(event: DeliveryEvent): boolean {
+  return Boolean(event.wicket && NON_DELIVERY_MATCH_EVENTS.has(event.wicket.dismissalType));
+}
+
+export function isDismissalAllowedOnFreeHit(dismissalType: DismissalType): boolean {
+  return FREE_HIT_ALLOWED_DISMISSALS.has(dismissalType);
+}
 
 export function formatOvers(legalBalls: number, ballsPerOver = 6): string {
   const safeBalls = Math.max(0, legalBalls);
@@ -80,7 +102,7 @@ export function getMaxWickets(config: MatchConfig, battingSideCount: number): nu
 }
 
 export function isLegalDelivery(event: DeliveryEvent, config: MatchConfig): boolean {
-  if (event.wicket && (event.wicket.dismissalType === 'retired-hurt' || event.wicket.dismissalType === 'retired-out' || event.wicket.dismissalType === 'timed-out')) {
+  if (isNonDeliveryMatchEvent(event)) {
     return false;
   }
   if (event.extraType === 'wide' && config.reballWides) return false;
@@ -89,19 +111,35 @@ export function isLegalDelivery(event: DeliveryEvent, config: MatchConfig): bool
 }
 
 export function isBatterBallFaced(event: DeliveryEvent): boolean {
-  if (event.wicket && (event.wicket.dismissalType === 'retired-hurt' || event.wicket.dismissalType === 'retired-out' || event.wicket.dismissalType === 'timed-out')) {
+  if (isNonDeliveryMatchEvent(event)) {
     return false;
   }
   // Standard cricket laws: wides do NOT count as balls faced; no-balls, byes, leg-byes DO count.
   return event.extraType !== 'wide';
 }
 
-export function isWicketCounted(event: DeliveryEvent): boolean {
-  return Boolean(event.wicket && !NON_WICKET_RETIREMENTS.has(event.wicket.dismissalType));
+export function isWicketCounted(event: DeliveryEvent, isFreeHit = false): boolean {
+  if (!event.wicket) return false;
+  if (NON_WICKET_RETIREMENTS.has(event.wicket.dismissalType)) return false;
+  if (
+    isFreeHit &&
+    !isNonDeliveryMatchEvent(event) &&
+    !isDismissalAllowedOnFreeHit(event.wicket.dismissalType)
+  ) {
+    return false;
+  }
+  return true;
 }
 
-export function isWicketCreditedToBowler(event: DeliveryEvent): boolean {
+export function isWicketCreditedToBowler(event: DeliveryEvent, isFreeHit = false): boolean {
   if (!event.wicket) return false;
+  if (
+    isFreeHit &&
+    !isNonDeliveryMatchEvent(event) &&
+    !isDismissalAllowedOnFreeHit(event.wicket.dismissalType)
+  ) {
+    return false;
+  }
   return BOWLER_CREDITED_DISMISSALS.has(event.wicket.dismissalType);
 }
 
@@ -116,12 +154,7 @@ export function getDeliveryRuns(
   byeAdd: number;
   legByeAdd: number;
 } {
-  if (
-    event.wicket &&
-    (event.wicket.dismissalType === 'retired-hurt' ||
-      event.wicket.dismissalType === 'retired-out' ||
-      event.wicket.dismissalType === 'timed-out')
-  ) {
+  if (isNonDeliveryMatchEvent(event)) {
     return { totalRuns: 0, bowlerRuns: 0, wideAdd: 0, noBallAdd: 0, byeAdd: 0, legByeAdd: 0 };
   }
 
@@ -130,7 +163,13 @@ export function getDeliveryRuns(
   let byeAdd = 0;
   let legByeAdd = 0;
   let bowlerRuns = 0;
-  const batRuns = Math.max(0, event.batRuns || 0);
+  const rawBatRuns = Math.max(0, event.batRuns || 0);
+  const batRuns =
+    event.extraType === 'wide' ||
+    event.extraType === 'bye' ||
+    event.extraType === 'leg-bye'
+      ? 0
+      : rawBatRuns;
   const extraRuns = Math.max(0, event.extraRuns || 0);
 
   switch (event.extraType) {
@@ -172,30 +211,47 @@ export function getDeliveryRuns(
   return { totalRuns, bowlerRuns, wideAdd, noBallAdd, byeAdd, legByeAdd };
 }
 
-export function getBadgeLabel(event: DeliveryEvent, config: MatchConfig): string {
-  const { wideAdd } = getDeliveryRuns(event, config);
-  if (event.wicket) {
-    if (event.wicket.dismissalType === 'retired-hurt') return 'RH';
-    if (event.wicket.dismissalType === 'retired-out') return 'RO';
-    const runs = event.batRuns + event.extraRuns;
+export function getBadgeLabel(
+  event: DeliveryEvent,
+  config: MatchConfig,
+  effectiveWicketOverride?: WicketInfo | null
+): string {
+  const { totalRuns, wideAdd, noBallAdd, byeAdd, legByeAdd } = getDeliveryRuns(event, config);
+  const activeWicket =
+    effectiveWicketOverride === undefined ? event.wicket : effectiveWicketOverride || undefined;
+  const effectiveBatRuns =
+    event.extraType === 'wide' ||
+    event.extraType === 'bye' ||
+    event.extraType === 'leg-bye'
+      ? 0
+      : Math.max(0, event.batRuns || 0);
+
+  if (activeWicket) {
+    if (activeWicket.dismissalType === 'retired-hurt') return 'RH';
+    if (activeWicket.dismissalType === 'retired-out') return 'RO';
     if (event.extraType === 'wide') return `W+${wideAdd}wd`;
-    if (event.extraType === 'no-ball') return runs > 0 ? `W+${runs}nb` : 'W+nb';
-    if (runs > 0) return `W+${runs}`;
+    if (event.extraType === 'no-ball') {
+      const nbOtherRuns = totalRuns - noBallAdd;
+      return nbOtherRuns > 0 ? `W+${nbOtherRuns}nb` : 'W+nb';
+    }
+    if (event.extraType === 'bye') return byeAdd > 0 ? `W+${byeAdd}b` : 'W';
+    if (event.extraType === 'leg-bye') return legByeAdd > 0 ? `W+${legByeAdd}lb` : 'W';
+    if (totalRuns > 0) return `W+${totalRuns}`;
     return 'W';
   }
   switch (event.extraType) {
     case 'wide':
       return event.extraRuns > 0 ? `${wideAdd}wd` : 'wd';
     case 'no-ball':
-      if (event.batRuns > 0) return `${event.batRuns}nb`;
-      if (event.extraRuns > 0) return `${event.extraRuns}b+nb`;
+      if (effectiveBatRuns > 0) return `${effectiveBatRuns}nb`;
+      if (byeAdd > 0) return `${byeAdd}b+nb`;
       return 'nb';
     case 'bye':
-      return `${event.extraRuns}b`;
+      return `${byeAdd}b`;
     case 'leg-bye':
-      return `${event.extraRuns}lb`;
+      return `${legByeAdd}lb`;
     default:
-      return event.batRuns === 0 ? '•' : String(event.batRuns);
+      return effectiveBatRuns === 0 ? '•' : String(effectiveBatRuns);
   }
 }
 
@@ -308,7 +364,8 @@ export function computeInnings(
     total: 0,
   };
 
-  const maxWickets = getMaxWickets(config, battingSide.playerIds.length);
+  const uniqueBattingPlayerIds = Array.from(new Set(battingSide.playerIds));
+  const maxWickets = getMaxWickets(config, uniqueBattingPlayerIds.length);
   const maxLegalBalls = Math.max(1, config.oversPerInnings * bpo);
 
   let strikerId: string | null = meta.openerStrikerId || null;
@@ -346,7 +403,8 @@ export function computeInnings(
 
   for (const event of events) {
     // Allow explicit lineup sync from event when user swapped strike or picked next batter/bowler
-    if (event.strikerId) {
+    // Guard against already-dismissed batters re-entering via lineup override (B5.4).
+    if (event.strikerId && !outPlayers.has(event.strikerId)) {
       strikerId = event.strikerId;
       ensureBatter(strikerId);
       // If a retired-hurt player returns, clear their retiredHurt status
@@ -359,7 +417,11 @@ export function computeInnings(
         }
       }
     }
-    if (event.nonStrikerId && event.nonStrikerId !== strikerId) {
+    if (
+      event.nonStrikerId &&
+      event.nonStrikerId !== strikerId &&
+      !outPlayers.has(event.nonStrikerId)
+    ) {
       nonStrikerId = event.nonStrikerId;
       ensureBatter(nonStrikerId);
       if (retiredHurtPlayers.has(nonStrikerId)) {
@@ -374,6 +436,18 @@ export function computeInnings(
       nonStrikerId = null;
     }
 
+    // Backfill empty partnership slot when an incoming batter enters on a later delivery (B5.1).
+    if (activePartnership.batter1Id === '' && strikerId && strikerId !== activePartnership.batter2Id) {
+      activePartnership.batter1Id = strikerId;
+    } else if (activePartnership.batter2Id === '' && strikerId && strikerId !== activePartnership.batter1Id) {
+      activePartnership.batter2Id = strikerId;
+    }
+    if (activePartnership.batter1Id === '' && nonStrikerId && nonStrikerId !== activePartnership.batter2Id) {
+      activePartnership.batter1Id = nonStrikerId;
+    } else if (activePartnership.batter2Id === '' && nonStrikerId && nonStrikerId !== activePartnership.batter1Id) {
+      activePartnership.batter2Id = nonStrikerId;
+    }
+
     if (event.bowlerId) {
       currentBowlerId = event.bowlerId;
       awaitingNewBowler = false;
@@ -383,12 +457,7 @@ export function computeInnings(
     overCompletedFlag = false;
 
     const strikerStats = ensureBatter(strikerId);
-    const isRetirementOnly = Boolean(
-      event.wicket &&
-        (event.wicket.dismissalType === 'retired-hurt' ||
-          event.wicket.dismissalType === 'retired-out' ||
-          event.wicket.dismissalType === 'timed-out')
-    );
+    const isRetirementOnly = isNonDeliveryMatchEvent(event);
     const bowlerStats = !isRetirementOnly ? ensureBowler(currentBowlerId) : null;
 
     const legal = isLegalDelivery(event, config);
@@ -444,27 +513,46 @@ export function computeInnings(
       }
     }
 
-    // Free-hit tracking
+    // Free-hit tracking: preserve across illegal deliveries (including wides & no-balls)
+    // and non-delivery match events until a valid delivery is completed, independent of reballWides/reballNoBalls.
     const wasFreeHit = nextBallIsFreeHit;
+    const isIllegalOrMatchEvent =
+      isRetirementOnly ||
+      event.extraType === 'wide' ||
+      event.extraType === 'no-ball';
     if (config.freeHitOnNoBall) {
       if (event.extraType === 'no-ball') {
         nextBallIsFreeHit = true;
-      } else if (legal) {
+      } else if (!isIllegalOrMatchEvent) {
         nextBallIsFreeHit = false;
       }
     } else {
       nextBallIsFreeHit = false;
     }
 
+    // Free-hit dismissal enforcement (B1.2):
+    // Non-delivery match events (retired-hurt, retired-out, timed-out) are processed separately
+    // and do not belong to the free-hit delivery dismissal whitelist.
+    const isWicketDisallowedOnFreeHit = Boolean(
+      event.wicket &&
+        wasFreeHit &&
+        !isRetirementOnly &&
+        !isDismissalAllowedOnFreeHit(event.wicket.dismissalType)
+    );
+    const effectiveWicket = isWicketDisallowedOnFreeHit ? undefined : event.wicket;
+    const effectiveWicketCounted = Boolean(
+      effectiveWicket && !NON_WICKET_RETIREMENTS.has(effectiveWicket.dismissalType)
+    );
+
     // Wicket handling
-    const bowlerCredit = isWicketCreditedToBowler(event);
-    if (event.wicket) {
-      const dismissedId = event.wicket.dismissedPlayerId || strikerId || '';
+    const bowlerCredit = isWicketCreditedToBowler(event, wasFreeHit);
+    if (effectiveWicket) {
+      const dismissedId = effectiveWicket.dismissedPlayerId || strikerId || '';
       const dismissedStats = ensureBatter(dismissedId);
       const bowlerName = playerNameMap[currentBowlerId || ''] || 'Bowler';
-      const fielderName = event.wicket.fielderId ? playerNameMap[event.wicket.fielderId] || 'Fielder' : undefined;
+      const fielderName = effectiveWicket.fielderId ? playerNameMap[effectiveWicket.fielderId] || 'Fielder' : undefined;
 
-      if (event.wicket.dismissalType === 'retired-hurt') {
+      if (effectiveWicket.dismissalType === 'retired-hurt') {
         retiredHurtPlayers.add(dismissedId);
         if (dismissedStats) {
           dismissedStats.isRetiredHurt = true;
@@ -478,11 +566,11 @@ export function computeInnings(
         if (dismissedStats) {
           dismissedStats.isOut = true;
           dismissedStats.isRetiredHurt = false;
-          dismissedStats.dismissalType = event.wicket.dismissalType;
+          dismissedStats.dismissalType = effectiveWicket.dismissalType;
           dismissedStats.bowlerId = bowlerCredit ? (currentBowlerId || undefined) : undefined;
-          dismissedStats.fielderId = event.wicket.fielderId;
+          dismissedStats.fielderId = effectiveWicket.fielderId;
           dismissedStats.dismissalText = formatDismissalText(
-            event.wicket.dismissalType,
+            effectiveWicket.dismissalType,
             bowlerName,
             fielderName
           );
@@ -496,12 +584,13 @@ export function computeInnings(
           legalBalls,
           oversDisplay: formatOvers(legalBalls, bpo),
           playerId: dismissedId,
-          dismissalType: event.wicket.dismissalType,
+          dismissalType: effectiveWicket.dismissalType,
         });
         partnerships.push({ ...activePartnership, wicketNumber: wickets });
+        const rawNextBatter = effectiveWicket.nextBatterId || '';
         activePartnership = {
           batter1Id: dismissedId === strikerId ? (nonStrikerId || '') : (strikerId || ''),
-          batter2Id: event.wicket.nextBatterId || '',
+          batter2Id: rawNextBatter && !outPlayers.has(rawNextBatter) ? rawNextBatter : '',
           runs: 0,
           balls: 0,
           wicketNumber: wickets + 1,
@@ -515,25 +604,28 @@ export function computeInnings(
     // - Wide: odd additional extraRuns (beyond widePenalty) rotate strike
     // - No-ball: odd batRuns OR odd extraRuns (running byes off no-ball) rotate strike
     let runningRuns = 0;
+    const safeBatRuns = Math.max(0, event.batRuns || 0);
+    const safeExtraRuns = Math.max(0, event.extraRuns || 0);
     if (!isRetirementOnly) {
       if (event.extraType === 'wide') {
-        runningRuns = event.extraRuns;
+        runningRuns = safeExtraRuns;
       } else if (event.extraType === 'no-ball') {
-        runningRuns = event.batRuns > 0 ? event.batRuns : event.extraRuns;
+        runningRuns = safeBatRuns > 0 ? safeBatRuns : safeExtraRuns;
       } else if (event.extraType === 'bye' || event.extraType === 'leg-bye') {
-        runningRuns = event.extraRuns;
+        runningRuns = safeExtraRuns;
       } else {
-        runningRuns = event.batRuns;
+        runningRuns = safeBatRuns;
       }
     }
 
-    if (event.wicket) {
-      const dismissedId = event.wicket.dismissedPlayerId;
+    if (effectiveWicket) {
+      const dismissedId = effectiveWicket.dismissedPlayerId || strikerId || '';
       const isStrikerOut = dismissedId === strikerId;
       const isNonStrikerOut = dismissedId === nonStrikerId;
-      const isRunOutCrossed = event.wicket.dismissalType === 'run-out' && Boolean(event.wicket.crossed);
+      const isRunOutCrossed = effectiveWicket.dismissalType === 'run-out' && Boolean(effectiveWicket.crossed);
 
-      const incomingId = event.wicket.nextBatterId || null;
+      const rawIncomingId = effectiveWicket.nextBatterId || null;
+      const incomingId = rawIncomingId && !outPlayers.has(rawIncomingId) ? rawIncomingId : null;
       if (isRunOutCrossed) {
         const survivor = isStrikerOut ? nonStrikerId : strikerId;
         if (incomingId) {
@@ -595,17 +687,22 @@ export function computeInnings(
     }
 
     // Record computed delivery for ball-by-ball and over summaries
-    const overBallLabel = `${Math.floor(prevLegalBalls / bpo)}.${ballInOver || ((prevLegalBalls % bpo) + 1)}`;
+    // Illegal deliveries use the completed ball index with a '+' suffix so labels never collide (B5.7).
+    const overBallLabel = legal
+      ? `${Math.floor(prevLegalBalls / bpo)}.${ballInOver}`
+      : `${Math.floor(prevLegalBalls / bpo)}.${prevLegalBalls % bpo}+`;
     const computed: ComputedDelivery = {
       event: { ...event, isFreeHit: wasFreeHit },
       overNumber,
       ballInOver,
       overBallLabel,
-      badgeLabel: getBadgeLabel(event, config),
+      badgeLabel: getBadgeLabel(event, config, effectiveWicket ?? null),
       isLegal: legal,
       totalRunsThisBall: ballTotal,
       bowlerRunsThisBall: ballBowler,
       isWicketCreditToBowler: bowlerCredit,
+      isWicketCounted: effectiveWicketCounted,
+      isWicketDisallowedOnFreeHit,
       scoreAfter: {
         runs: totalRuns,
         wickets,
@@ -622,6 +719,7 @@ export function computeInnings(
         over = {
           overNumber,
           bowlerId: currentBowlerId || '',
+          bowlerIds: currentBowlerId ? [currentBowlerId] : [],
           runs: 0,
           bowlerRuns: 0,
           wickets: 0,
@@ -631,12 +729,20 @@ export function computeInnings(
         };
         overMap.set(overNumber, over);
       }
+      if (!over.bowlerIds) over.bowlerIds = over.bowlerId ? [over.bowlerId] : [];
+      if (currentBowlerId && !over.bowlerIds.includes(currentBowlerId)) {
+        over.bowlerIds.push(currentBowlerId);
+      }
       over.runs += ballTotal;
       over.bowlerRuns += ballBowler;
-      if (event.wicket && isWicketCounted(event)) over.wickets += 1;
+      if (effectiveWicketCounted) over.wickets += 1;
       if (legal) over.legalBalls += 1;
       over.balls.push(computed);
-      over.isMaiden = over.legalBalls === bpo && over.bowlerRuns === 0;
+      // Neither bowler receives a maiden when multiple bowlers share an over (B5.2).
+      over.isMaiden =
+        over.legalBalls === bpo &&
+        over.bowlerRuns === 0 &&
+        over.bowlerIds.length === 1;
     }
 
     // End of over handling
@@ -661,7 +767,7 @@ export function computeInnings(
   const battedOrOutOrRetired = new Set<string>([...outPlayers, ...retiredHurtPlayers]);
   if (strikerId) battedOrOutOrRetired.add(strikerId);
   if (nonStrikerId) battedOrOutOrRetired.add(nonStrikerId);
-  const availableFreshBatters = battingSide.playerIds.filter((id) => !battedOrOutOrRetired.has(id));
+  const availableFreshBatters = uniqueBattingPlayerIds.filter((id) => !battedOrOutOrRetired.has(id));
   const availableBatters = [...availableFreshBatters, ...Array.from(retiredHurtPlayers)];
 
   if (config.lastManBatting && awaitingNewBatter && availableBatters.length === 0) {
@@ -687,7 +793,7 @@ export function computeInnings(
   const overs = Array.from(overMap.values()).sort((a, b) => a.overNumber - b.overNumber);
   const maidensByBowler = new Map<string, number>();
   for (const ov of overs) {
-    if (ov.isMaiden && ov.bowlerId) {
+    if (ov.isMaiden && ov.bowlerId && (!ov.bowlerIds || ov.bowlerIds.length === 1)) {
       maidensByBowler.set(ov.bowlerId, (maidensByBowler.get(ov.bowlerId) || 0) + 1);
     }
   }
@@ -810,7 +916,8 @@ export function computeMatchResult(
   const { battingSide: inn1Bat, bowlingSide: inn1Bowl } = getMatchSidesForInnings(match, 1);
 
   if (inn2.totalRuns >= inn1.totalRuns + 1) {
-    const maxWkts = getMaxWickets(match.config, inn1Bowl.playerIds.length);
+    const uniqueInn2PlayerCount = new Set(inn1Bowl.playerIds).size;
+    const maxWkts = getMaxWickets(match.config, uniqueInn2PlayerCount);
     const wicketsLeft = Math.max(0, maxWkts - inn2.wickets);
     return {
       winnerSideId: inn1Bowl.id,
@@ -952,8 +1059,9 @@ export function computeAllPlayerCareerStats(
         }
       }
 
-      // Fielding events
+      // Fielding events (skip dismissals disallowed on free hits)
       for (const d of inn.deliveries) {
+        if (d.isWicketDisallowedOnFreeHit) continue;
         const w = d.event.wicket;
         if (!w) continue;
         if (w.dismissalType === 'caught-and-bowled' && d.event.bowlerId) {

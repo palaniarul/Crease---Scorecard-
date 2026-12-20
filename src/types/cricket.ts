@@ -221,6 +221,7 @@ export interface Partnership {
 export interface OverSummary {
   overNumber: number; // 1-indexed
   bowlerId: string;
+  bowlerIds?: string[]; // distinct bowlers who delivered balls in this over
   runs: number; // total runs in this over including extras
   bowlerRuns: number; // runs charged to bowler
   wickets: number;
@@ -233,12 +234,14 @@ export interface ComputedDelivery {
   event: DeliveryEvent;
   overNumber: number; // 1-indexed
   ballInOver: number; // 1..ballsPerOver for legal balls, 0 for illegal
-  overBallLabel: string; // e.g. "0.3", "2.6"
+  overBallLabel: string; // e.g. "0.3", "0.2+", "2.6"
   badgeLabel: string; // e.g. "4", "6", "W", "1wd", "nb+4", "2lb", "•"
   isLegal: boolean;
   totalRunsThisBall: number;
   bowlerRunsThisBall: number;
   isWicketCreditToBowler: boolean;
+  isWicketCounted?: boolean;
+  isWicketDisallowedOnFreeHit?: boolean;
   scoreAfter: { runs: number; wickets: number; legalBalls: number; oversDisplay: string };
 }
 
