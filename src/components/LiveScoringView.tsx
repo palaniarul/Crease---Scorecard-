@@ -5,7 +5,7 @@ import {
   ClipboardList,
   Flag,
   RotateCcw,
-  Trash2,
+  SlidersHorizontal,
   UserPlus,
   X,
 } from 'lucide-react';
@@ -14,13 +14,19 @@ import type {
   DismissalType,
   ExtraType,
   Match,
+  MatchConfig,
   Player,
 } from '../types/cricket';
 import {
   computeInnings,
   DISMISSAL_LABELS,
   generateId,
+  getEffectiveMatchConfig,
+  getExternalFieldingPenaltyRuns,
   getMatchSidesForInnings,
+  isDismissalAllowedByRules,
+  isMatchRulesLocked,
+  reconstructInningsDeliveries,
 } from '../engine/scoring';
 import {
   db,
@@ -29,25 +35,35 @@ import {
   refreshMatchSummary,
 } from '../db/database';
 import {
-  applyEditExtraTypeChange,
+  buildRecordedDeliveryEvent,
+  buildReopenDeclaredInningsMatch,
+  buildSecondInningsRollbackResult,
   buildWicketDeliveryPayload,
   canDismissNonStriker,
-  getAvailableDismissalOptions,
-  getDefaultDismissalType,
+  clearInningsDeclarationMeta,
+  getDefaultDismissalTypeForConfig,
   getDeliveryDismissalDisplay,
+  getEffectiveAvailableDismissals,
   getInitialInningsBreakSelection,
+  getMatchRulesLockReason,
+  isExtraAllowedByRules,
   isMatchWritable,
   isNonDeliveryDismissal,
-  MAX_EDIT_RUNS,
   MAX_WICKET_RUNS,
+  maybeClearRulesLockedAt,
   normalizeEditedDelivery,
   normalizeWicketFormForDismissal,
   shouldCloseSheetAfterSave,
   stripDerivedDeliveryFields,
   supportsFielderSelection,
+  validateMatchRulesConfig,
   type RecordDeliveryOutcome,
+  type SecondInningsDraftOpeners,
 } from '../utils/scoringUi';
 import { ConfirmModal } from './ConfirmModal';
+import { EditDeliveryModal } from './EditDeliveryModal';
+import { MatchRulesEditor } from './MatchRulesEditor';
+import { RecentBallsDrawer } from './RecentBallsDrawer';
 
 interface LiveScoringViewProps {
   match: Match;
@@ -78,7 +94,16 @@ export const LiveScoringView: React.FC<LiveScoringViewProps> = ({
 
   const inn1Sides = getMatchSidesForInnings(match, 1);
   const inn1 = useMemo(
-    () => computeInnings(match.inningsMeta[1], deliveries, inn1Sides.battingSide, match.config, playerNameMap),
+    () =>
+      computeInnings(
+        match.inningsMeta[1],
+        deliveries,
+        inn1Sides.battingSide,
+        match.config,
+        playerNameMap,
+        undefined,
+        getExternalFieldingPenaltyRuns(deliveries, 1)
+      ),
     [match, deliveries, inn1Sides.battingSide, playerNameMap]
   );
 
@@ -91,13 +116,16 @@ export const LiveScoringView: React.FC<LiveScoringViewProps> = ({
       inn2Sides.battingSide,
       match.config,
       playerNameMap,
-      inn1.totalRuns + 1
+      inn1.totalRuns + 1,
+      getExternalFieldingPenaltyRuns(deliveries, 2)
     );
   }, [match, deliveries, inn2Sides.battingSide, playerNameMap, inn1.totalRuns]);
 
   const activeInningsNumber: 1 | 2 = match.inningsMeta[2] ? 2 : 1;
   const activeInnings = activeInningsNumber === 2 && inn2 ? inn2 : inn1;
   const activeSides = activeInningsNumber === 2 ? inn2Sides : inn1Sides;
+  const activeInningsMeta = match.inningsMeta[activeInningsNumber];
+  const isActiveInningsDeclared = Boolean(activeInningsMeta?.declared);
 
   // UI transient overrides for striker swap & selected next batter / bowler before next ball
   const [manualSwapForSeq, setManualSwapForSeq] = useState<number | null>(null);
@@ -113,9 +141,15 @@ export const LiveScoringView: React.FC<LiveScoringViewProps> = ({
   const [batterSheetOpen, setBatterSheetOpen] = useState(false);
   const [endMatchConfirm, setEndMatchConfirm] = useState(false);
   const [declareConfirm, setDeclareConfirm] = useState(false);
+  const [rollbackInn2Confirm, setRollbackInn2Confirm] = useState(false);
+  const [rulesModalOpen, setRulesModalOpen] = useState(false);
+  const [draftRulesConfig, setDraftRulesConfig] = useState<MatchConfig | null>(null);
+  const [rulesError, setRulesError] = useState('');
   const [editingBall, setEditingBall] = useState<DeliveryEvent | null>(null);
   const [editBallError, setEditBallError] = useState('');
   const [deleteBallConfirm, setDeleteBallConfirm] = useState(false);
+  const [deleteConfirmConfirmedIssues, setDeleteConfirmConfirmedIssues] = useState(false);
+  const [recentDrawerOpen, setRecentDrawerOpen] = useState(false);
 
   // Wicket form state
   const [dismissalType, setDismissalType] = useState<DismissalType>('caught');
@@ -136,9 +170,22 @@ export const LiveScoringView: React.FC<LiveScoringViewProps> = ({
   const writingRef = useRef(false);
   const noticeTimerRef = useRef<number | null>(null);
   const inningsBreakInitRef = useRef<string | null>(null);
+  const pendingRollbackOpenersRef = useRef<SecondInningsDraftOpeners | null>(null);
+
+  const effectiveConfig = useMemo(() => getEffectiveMatchConfig(match.config), [match.config]);
+  const rulesLocked = isMatchRulesLocked(match, deliveries.length);
+  const rulesLockReason = getMatchRulesLockReason(match, deliveries.length);
+  const availableDismissals = useMemo(
+    () =>
+      getEffectiveAvailableDismissals(match.config, Boolean(activeInnings.nextBallIsFreeHit)),
+    [match.config, activeInnings.nextBallIsFreeHit]
+  );
+  const maxSquadCount = Math.max(match.sideA.playerIds.length, match.sideB.playerIds.length, 1);
 
   const isAbandoned = !isMatchWritable(match.status);
   const hasSecondInnings = Boolean(match.inningsMeta[2]);
+  const canRollbackInn2 =
+    !isAbandoned && activeInningsNumber === 2 && activeInnings.deliveries.length === 0;
 
   useEffect(() => {
     return () => {
@@ -149,17 +196,26 @@ export const LiveScoringView: React.FC<LiveScoringViewProps> = ({
   }, []);
 
   // Initialize 2nd-innings opener defaults once per innings-break entry (F4-D2).
+  // When returning from an empty 2nd-innings rollback (F4-C2), restore prior opener picks.
   useEffect(() => {
     if (match.status === 'innings-break' && !hasSecondInnings) {
       if (inningsBreakInitRef.current !== match.id) {
         inningsBreakInitRef.current = match.id;
-        const defaults = getInitialInningsBreakSelection(
-          inn2Sides.battingSide.playerIds,
-          inn2Sides.bowlingSide.playerIds
-        );
-        setS2Striker(defaults.strikerId);
-        setS2NonStriker(defaults.nonStrikerId);
-        setS2Bowler(defaults.bowlerId);
+        const rolledBackDraft = pendingRollbackOpenersRef.current;
+        if (rolledBackDraft) {
+          pendingRollbackOpenersRef.current = null;
+          setS2Striker(rolledBackDraft.strikerId);
+          setS2NonStriker(rolledBackDraft.nonStrikerId);
+          setS2Bowler(rolledBackDraft.bowlerId);
+        } else {
+          const defaults = getInitialInningsBreakSelection(
+            inn2Sides.battingSide.playerIds,
+            inn2Sides.bowlingSide.playerIds
+          );
+          setS2Striker(defaults.strikerId);
+          setS2NonStriker(defaults.nonStrikerId);
+          setS2Bowler(defaults.bowlerId);
+        }
       }
     } else if (inningsBreakInitRef.current === match.id) {
       inningsBreakInitRef.current = null;
@@ -270,33 +326,72 @@ export const LiveScoringView: React.FC<LiveScoringViewProps> = ({
       return await db.transaction('rw', [db.matches, db.deliveries], async () => {
         const latest = await db.matches.get(match.id);
         if (!latest || !isMatchWritable(latest.status)) {
-          return 'abandoned' as const;
+          return { status: 'abandoned' as const };
         }
+        if (partial.extraType && !isExtraAllowedByRules(partial.extraType, latest.config)) {
+          return {
+            status: 'rule-blocked' as const,
+            error: `${partial.extraType.replace('-', ' ')} extras are disabled by this match's rules.`,
+          };
+        }
+        if (
+          partial.wicket &&
+          !isDismissalAllowedByRules(partial.wicket.dismissalType, latest.config)
+        ) {
+          return {
+            status: 'rule-blocked' as const,
+            error: `${DISMISSAL_LABELS[partial.wicket.dismissalType]} is disabled by this match's rules.`,
+          };
+        }
+        const existingCount = await db.deliveries
+          .where('matchId')
+          .equals(match.id)
+          .count();
         const sequence = await getNextMatchDeliverySequence(match.id);
-        const event: DeliveryEvent = {
+        const now = Date.now();
+        const manualIncomingBatterId =
+          activeInnings.awaitingNewBatter && pendingBatterId ? pendingBatterId : undefined;
+        const event = buildRecordedDeliveryEvent({
           id: generateId('d'),
           matchId: match.id,
           inningsNumber: activeInningsNumber,
           sequence,
-          timestamp: Date.now(),
-          strikerId: effStrikerId,
-          nonStrikerId: effNonStrikerId || '',
-          bowlerId: effBowlerId,
+          timestamp: now,
+          effStrikerId,
+          effNonStrikerId: effNonStrikerId || '',
+          effBowlerId,
+          isSwapped,
+          manualBowler: Boolean(pendingBowlerId),
+          manualIncomingBatterId,
+          manualIncomingBatterEnd: manualIncomingBatterId
+            ? activeInnings.awaitingBatterEnd || 'striker'
+            : undefined,
           batRuns: partial.batRuns,
           extraType: partial.extraType,
           extraRuns: partial.extraRuns,
           wicket: partial.wicket,
           note: partial.note,
-        };
+        });
         await db.deliveries.put(event);
+        if (existingCount === 0 && latest.config.rulesLockedAt === undefined) {
+          await db.matches.put({
+            ...latest,
+            config: { ...latest.config, rulesLockedAt: now },
+            updatedAt: now,
+          });
+        }
         await refreshMatchSummary(match.id);
-        return 'saved' as const;
+        return { status: 'saved' as const };
       });
     }, 'Failed to save delivery. Please try again.');
 
     if (!res.ok) return 'failed';
-    if (res.value === 'abandoned') {
+    if (res.value.status === 'abandoned') {
       flashNotice('This match is abandoned and read-only.', 'error');
+      return 'blocked';
+    }
+    if (res.value.status === 'rule-blocked') {
+      flashNotice(res.value.error, 'error');
       return 'blocked';
     }
     clearTransientCreaseState();
@@ -312,9 +407,51 @@ export const LiveScoringView: React.FC<LiveScoringViewProps> = ({
   const openEditBall = (event: DeliveryEvent) => {
     if (isAbandoned || isSaving) return;
     const raw = deliveries.find((d) => d.id === event.id) || event;
+    setRecentDrawerOpen(false);
     setEditingBall(stripDerivedDeliveryFields(raw));
     setEditBallError('');
     setDeleteBallConfirm(false);
+  };
+
+  const handleRequestDeleteFromDrawer = (event: DeliveryEvent) => {
+    if (isAbandoned || isSaving) return;
+    const raw = stripDerivedDeliveryFields(
+      deliveries.find((d) => d.id === event.id) || event
+    );
+    const meta = match.inningsMeta[raw.inningsNumber];
+    if (!meta) return;
+    const innEvents = deliveries
+      .filter((d) => d.inningsNumber === raw.inningsNumber)
+      .sort((a, b) => a.sequence - b.sequence);
+    const candidateEvents = innEvents.filter((d) => d.id !== raw.id);
+    const sides = getMatchSidesForInnings(match, raw.inningsNumber);
+    const inn2Count =
+      raw.inningsNumber === 1
+        ? deliveries.filter((d) => d.inningsNumber === 2).length
+        : undefined;
+    const recon = reconstructInningsDeliveries(
+      meta,
+      innEvents,
+      candidateEvents,
+      sides.battingSide,
+      match.config,
+      {
+        playerNameMap,
+        target: raw.inningsNumber === 2 ? inn1.totalRuns + 1 : undefined,
+        externalPenaltyRuns: getExternalFieldingPenaltyRuns(deliveries, raw.inningsNumber),
+        editedSequence: raw.sequence,
+        innings2DeliveryCount: inn2Count,
+      }
+    );
+
+    setRecentDrawerOpen(false);
+    setEditingBall(raw);
+    setEditBallError('');
+    setDeleteConfirmConfirmedIssues(false);
+    const hasBlockingOrConfirm = recon.issues.some(
+      (i) => i.severity === 'error' || i.severity === 'confirm'
+    );
+    setDeleteBallConfirm(!hasBlockingOrConfirm);
   };
 
   const handleUndo = async () => {
@@ -328,17 +465,54 @@ export const LiveScoringView: React.FC<LiveScoringViewProps> = ({
         if (!latest || !isMatchWritable(latest.status)) {
           return 'abandoned' as const;
         }
+        const targetInningsNumber: 1 | 2 = latest.inningsMeta[2] ? 2 : 1;
+        const targetMeta = latest.inningsMeta[targetInningsNumber];
         const innDeliveries = (
           await db.deliveries
             .where('[matchId+inningsNumber]')
-            .equals([match.id, activeInningsNumber])
+            .equals([match.id, targetInningsNumber])
             .toArray()
         ).sort((a, b) => a.sequence - b.sequence || a.timestamp - b.timestamp);
         const last = innDeliveries[innDeliveries.length - 1];
-        if (!last) return 'empty' as const;
+        if (!last) {
+          if (targetMeta?.declared) {
+            const reopened = buildReopenDeclaredInningsMatch(latest, targetInningsNumber);
+            if (reopened.ok) {
+              await db.matches.put(reopened.match);
+              await refreshMatchSummary(match.id);
+              return 'reopened' as const;
+            }
+          }
+          if (targetInningsNumber === 2) {
+            return 'confirm-rollback-inn2' as const;
+          }
+          return 'empty' as const;
+        }
+
         await db.deliveries.delete(last.id);
+        const wasDeclared = Boolean(targetMeta?.declared);
+        const remainingCount = await db.deliveries
+          .where('matchId')
+          .equals(match.id)
+          .count();
+        let updatedMatch = latest;
+        if (wasDeclared && targetMeta) {
+          updatedMatch = {
+            ...updatedMatch,
+            inningsMeta: {
+              ...updatedMatch.inningsMeta,
+              [targetInningsNumber]: clearInningsDeclarationMeta(targetMeta),
+            },
+            result: targetInningsNumber === 2 ? undefined : updatedMatch.result,
+            updatedAt: Date.now(),
+          };
+        }
+        updatedMatch = maybeClearRulesLockedAt(updatedMatch, remainingCount);
+        if (updatedMatch !== latest) {
+          await db.matches.put(updatedMatch);
+        }
         await refreshMatchSummary(match.id);
-        return 'undone' as const;
+        return wasDeclared ? ('undone-and-reopened' as const) : ('undone' as const);
       });
     }, 'Failed to undo last ball. Please try again.');
 
@@ -347,16 +521,179 @@ export const LiveScoringView: React.FC<LiveScoringViewProps> = ({
       flashNotice('This match is abandoned and read-only.', 'error');
       return;
     }
+    if (res.value === 'confirm-rollback-inn2') {
+      setRollbackInn2Confirm(true);
+      return;
+    }
     if (res.value === 'empty') {
       flashNotice('No deliveries to undo.');
       return;
     }
     clearTransientCreaseState();
-    flashNotice('Last ball undone.');
+    if (res.value === 'reopened') {
+      flashNotice('Innings declaration undone — innings reopened.');
+    } else if (res.value === 'undone-and-reopened') {
+      flashNotice('Last ball undone and innings reopened.');
+    } else {
+      flashNotice('Last ball undone.');
+    }
+  };
+
+  const handleReopenDeclaredInnings = async () => {
+    if (isAbandoned) {
+      flashNotice('This match is abandoned and read-only.', 'error');
+      return;
+    }
+    const res = await runExclusiveWrite(async () => {
+      return await db.transaction('rw', [db.matches, db.deliveries], async () => {
+        const latest = await db.matches.get(match.id);
+        if (!latest) return { ok: false as const, reason: 'missing' as const };
+        const targetInningsNumber: 1 | 2 = latest.inningsMeta[2] ? 2 : 1;
+        const reopened = buildReopenDeclaredInningsMatch(latest, targetInningsNumber);
+        if (!reopened.ok) return reopened;
+        await db.matches.put(reopened.match);
+        await refreshMatchSummary(match.id);
+        return { ok: true as const };
+      });
+    }, 'Failed to reopen innings. Please try again.');
+
+    if (!res.ok) return;
+    if (!res.value.ok) {
+      if (res.value.reason === 'abandoned') {
+        flashNotice('This match is abandoned and read-only.', 'error');
+      } else {
+        flashNotice('This innings is not declared.');
+      }
+      return;
+    }
+    clearTransientCreaseState();
+    flashNotice('Innings reopened — all balls preserved.');
+  };
+
+  const handleRollbackSecondInnings = async () => {
+    if (isAbandoned) {
+      setRollbackInn2Confirm(false);
+      flashNotice('This match is abandoned and read-only.', 'error');
+      return;
+    }
+    const res = await runExclusiveWrite(async () => {
+      return await db.transaction('rw', [db.matches, db.deliveries], async () => {
+        const latest = await db.matches.get(match.id);
+        if (!latest) return { ok: false as const, reason: 'missing' as const };
+        const inn2Count = await db.deliveries
+          .where('[matchId+inningsNumber]')
+          .equals([match.id, 2])
+          .count();
+        const rolledBack = buildSecondInningsRollbackResult(latest, inn2Count);
+        if (!rolledBack.ok) return rolledBack;
+        await db.matches.put(rolledBack.match);
+        await refreshMatchSummary(match.id);
+        return {
+          ok: true as const,
+          removedOpeners: rolledBack.removedOpeners,
+        };
+      });
+    }, 'Failed to return to innings break. Please try again.');
+
+    if (!res.ok) {
+      setRollbackInn2Confirm(false);
+      return;
+    }
+    setRollbackInn2Confirm(false);
+    if (!res.value.ok) {
+      if (res.value.reason === 'abandoned') {
+        flashNotice('This match is abandoned and read-only.', 'error');
+      } else if (res.value.reason === 'has-deliveries') {
+        flashNotice(
+          'Cannot return to innings break — 2nd innings already has deliveries.',
+          'error'
+        );
+      } else {
+        flashNotice('2nd innings is not active.');
+      }
+      return;
+    }
+    pendingRollbackOpenersRef.current = res.value.removedOpeners;
+    clearTransientCreaseState();
+    flashNotice('Returned to innings break. 1st innings and target preserved.');
+  };
+
+  const openRulesModal = () => {
+    setDraftRulesConfig(getEffectiveMatchConfig(match.config));
+    setRulesError('');
+    setRulesModalOpen(true);
+  };
+
+  const handleSaveMatchRules = async () => {
+    if (!draftRulesConfig) return;
+    if (isAbandoned) {
+      setRulesError('This match is abandoned and read-only.');
+      return;
+    }
+    const validated = validateMatchRulesConfig(draftRulesConfig);
+    if (!validated.ok) {
+      setRulesError(validated.error);
+      return;
+    }
+    const res = await runExclusiveWrite(async () => {
+      return await db.transaction('rw', [db.matches, db.deliveries], async () => {
+        const latest = await db.matches.get(match.id);
+        if (!latest || !isMatchWritable(latest.status)) {
+          return { ok: false as const, error: 'This match is abandoned and read-only.' };
+        }
+        const deliveryCount = await db.deliveries
+          .where('matchId')
+          .equals(match.id)
+          .count();
+        if (isMatchRulesLocked(latest, deliveryCount)) {
+          return {
+            ok: false as const,
+            error:
+              getMatchRulesLockReason(latest, deliveryCount) ||
+              'Match rules are locked and cannot be edited.',
+          };
+        }
+        const minSquad = Math.max(
+          latest.sideA.playerIds.length,
+          latest.sideB.playerIds.length,
+          1
+        );
+        if (validated.config.playersPerSide < minSquad) {
+          return {
+            ok: false as const,
+            error: `Players per side (${validated.config.playersPerSide}) cannot be less than the squad size (${minSquad}).`,
+          };
+        }
+        await db.matches.put({
+          ...latest,
+          config: validated.config,
+          updatedAt: Date.now(),
+        });
+        await refreshMatchSummary(match.id);
+        return { ok: true as const };
+      });
+    }, 'Failed to save match rules. Please try again.');
+
+    if (!res.ok) {
+      setRulesError('Failed to save match rules. Please try again.');
+      return;
+    }
+    if (!res.value.ok) {
+      setRulesError(res.value.error);
+      flashNotice(res.value.error, 'error');
+      return;
+    }
+    setRulesError('');
+    setRulesModalOpen(false);
+    flashNotice('Match rules updated.');
   };
 
   const openExtraSheet = (type: ExtraType) => {
     if (isAbandoned || isSaving) return;
+    if (!isExtraAllowedByRules(type, match.config)) {
+      flashNotice(`${type.replace('-', ' ')} extras are disabled by this match's rules.`);
+      return;
+    }
     if (activeInnings.isComplete) {
       flashNotice('This innings is already complete.');
       return;
@@ -440,7 +777,14 @@ export const LiveScoringView: React.FC<LiveScoringViewProps> = ({
       flashNotice('Choose the next bowler for the new over.');
       return;
     }
-    const defaultType = getDefaultDismissalType(Boolean(activeInnings.nextBallIsFreeHit));
+    const defaultType = getDefaultDismissalTypeForConfig(
+      match.config,
+      Boolean(activeInnings.nextBallIsFreeHit)
+    );
+    if (!defaultType) {
+      flashNotice('No dismissal types are enabled by this match’s rules.', 'error');
+      return;
+    }
     setDismissalType(defaultType);
     setDismissedId(effStrikerId || '');
     setFielderId('');
@@ -465,6 +809,7 @@ export const LiveScoringView: React.FC<LiveScoringViewProps> = ({
         isFreeHit: Boolean(activeInnings.nextBallIsFreeHit),
         strikerId: effStrikerId || '',
         nextBatterId: wicketNextBatterId,
+        config: match.config,
       }
     );
     if (!validation.ok) {
@@ -538,10 +883,18 @@ export const LiveScoringView: React.FC<LiveScoringViewProps> = ({
       flashNotice('This match is abandoned and read-only.', 'error');
       return;
     }
+    if (!effectiveConfig.allowDeclarations) {
+      setDeclareConfirm(false);
+      flashNotice('Declarations are disabled by this match’s rules.', 'error');
+      return;
+    }
     const res = await runExclusiveWrite(async () => {
       return await db.transaction('rw', [db.matches, db.deliveries], async () => {
         const latest = await db.matches.get(match.id);
         if (!latest || !isMatchWritable(latest.status)) return 'abandoned' as const;
+        if (!getEffectiveMatchConfig(latest.config).allowDeclarations) {
+          return 'disabled' as const;
+        }
         const meta = latest.inningsMeta[activeInningsNumber];
         if (!meta) return 'missing' as const;
         const updated: Match = {
@@ -564,6 +917,10 @@ export const LiveScoringView: React.FC<LiveScoringViewProps> = ({
       flashNotice('This match is abandoned and read-only.', 'error');
       return;
     }
+    if (res.value === 'disabled') {
+      flashNotice('Declarations are disabled by this match’s rules.', 'error');
+      return;
+    }
     clearTransientCreaseState();
   };
 
@@ -573,32 +930,47 @@ export const LiveScoringView: React.FC<LiveScoringViewProps> = ({
       setEndMatchConfirm(false);
       return;
     }
+    if (!effectiveConfig.allowAbandonment) {
+      setEndMatchConfirm(false);
+      flashNotice('Match abandonment is disabled by this match’s rules.', 'error');
+      return;
+    }
     const res = await runExclusiveWrite(async () => {
-      await db.transaction('rw', [db.matches, db.deliveries], async () => {
+      return await db.transaction('rw', [db.matches, db.deliveries], async () => {
         const latest = await db.matches.get(match.id);
-        if (!latest || !isMatchWritable(latest.status)) return;
+        if (!latest || !isMatchWritable(latest.status)) return 'abandoned' as const;
+        if (!getEffectiveMatchConfig(latest.config).allowAbandonment) {
+          return 'disabled' as const;
+        }
         await db.matches.update(match.id, {
           status: 'abandoned',
           result: { type: 'abandoned', summary: 'Match abandoned' },
           updatedAt: Date.now(),
         });
+        return 'ok' as const;
       });
     }, 'Failed to abandon match. Please try again.');
 
     if (!res.ok) return;
     setEndMatchConfirm(false);
+    if (res.value === 'disabled') {
+      flashNotice('Match abandonment is disabled by this match’s rules.', 'error');
+      return;
+    }
     clearTransientCreaseState();
     onOpenScorecard();
   };
 
-  const handleSaveEditedBall = async () => {
-    if (!editingBall) return;
+  const handleSaveEditedBall = async (
+    candidate: DeliveryEvent,
+    confirmedIssues: boolean
+  ) => {
     if (isAbandoned) {
       setEditBallError('This match is abandoned and read-only.');
       flashNotice('This match is abandoned and read-only.', 'error');
       return;
     }
-    const normalized = normalizeEditedDelivery(editingBall);
+    const normalized = normalizeEditedDelivery(candidate, match.config);
     if (!normalized.ok) {
       setEditBallError(normalized.error);
       flashNotice(normalized.error, 'error');
@@ -610,11 +982,80 @@ export const LiveScoringView: React.FC<LiveScoringViewProps> = ({
       return await db.transaction('rw', [db.matches, db.deliveries], async () => {
         const latest = await db.matches.get(match.id);
         if (!latest || !isMatchWritable(latest.status)) {
-          return 'abandoned' as const;
+          return { status: 'abandoned' as const };
         }
-        await db.deliveries.put(ballToSave);
+        const meta = latest.inningsMeta[ballToSave.inningsNumber];
+        if (!meta) {
+          return { status: 'error' as const, message: 'Innings metadata is missing.' };
+        }
+        const allLatest = await db.deliveries
+          .where('matchId')
+          .equals(match.id)
+          .toArray();
+        const oldInningsEvents = allLatest
+          .filter((d) => d.inningsNumber === ballToSave.inningsNumber)
+          .sort((a, b) => a.sequence - b.sequence || a.timestamp - b.timestamp);
+        if (!oldInningsEvents.some((d) => d.id === ballToSave.id)) {
+          return {
+            status: 'error' as const,
+            message: 'This delivery was changed or removed. Please reopen and retry.',
+          };
+        }
+        const candidateEvents = oldInningsEvents.map((d) =>
+          d.id === ballToSave.id ? ballToSave : d
+        );
+        const inn2Count = allLatest.filter((d) => d.inningsNumber === 2).length;
+        const sides = getMatchSidesForInnings(latest, ballToSave.inningsNumber);
+        const extPen = getExternalFieldingPenaltyRuns(allLatest, ballToSave.inningsNumber);
+        const inn1Total =
+          ballToSave.inningsNumber === 2
+            ? computeInnings(
+                latest.inningsMeta[1],
+                allLatest,
+                getMatchSidesForInnings(latest, 1).battingSide,
+                latest.config,
+                playerNameMap,
+                undefined,
+                getExternalFieldingPenaltyRuns(allLatest, 1)
+              ).totalRuns
+            : 0;
+
+        const recon = reconstructInningsDeliveries(
+          meta,
+          oldInningsEvents,
+          candidateEvents,
+          sides.battingSide,
+          latest.config,
+          {
+            playerNameMap,
+            target: ballToSave.inningsNumber === 2 ? inn1Total + 1 : undefined,
+            externalPenaltyRuns: extPen,
+            editedSequence: ballToSave.sequence,
+            explicitlyEditedIds: new Set([ballToSave.id]),
+            innings2DeliveryCount: ballToSave.inningsNumber === 1 ? inn2Count : undefined,
+          }
+        );
+
+        const blockingError = recon.issues.find((i) => i.severity === 'error');
+        if (blockingError) {
+          return { status: 'error' as const, message: blockingError.message };
+        }
+        const needsConfirm = recon.issues.some((i) => i.severity === 'confirm');
+        if (needsConfirm && !confirmedIssues) {
+          return {
+            status: 'error' as const,
+            message:
+              'Please review and confirm the downstream impact checkbox before saving.',
+          };
+        }
+
+        const cleanToPut = recon.events.map((ev) => stripDerivedDeliveryFields(ev));
+        await db.deliveries.bulkPut(cleanToPut);
         await refreshMatchSummary(match.id);
-        return 'saved' as const;
+        return {
+          status: 'saved' as const,
+          affectedCount: recon.changedDeliveryIds.length,
+        };
       });
     }, 'Failed to save delivery correction. Please try again.');
 
@@ -622,15 +1063,25 @@ export const LiveScoringView: React.FC<LiveScoringViewProps> = ({
       setEditBallError('Failed to save delivery correction. Please try again.');
       return;
     }
-    if (res.value === 'abandoned') {
+    if (res.value.status === 'abandoned') {
       setEditBallError('This match is abandoned and read-only.');
       flashNotice('This match is abandoned and read-only.', 'error');
+      return;
+    }
+    if (res.value.status === 'error') {
+      setEditBallError(res.value.message);
+      flashNotice(res.value.message, 'error');
       return;
     }
     clearTransientCreaseState();
     setEditingBall(null);
     setEditBallError('');
-    flashNotice('Delivery updated & score recalculated.');
+    setDeleteConfirmConfirmedIssues(false);
+    flashNotice(
+      res.value.affectedCount > 1
+        ? `Delivery updated (${res.value.affectedCount} events recalculated).`
+        : 'Delivery updated & score recalculated.'
+    );
   };
 
   const handleDeleteEditedBall = async () => {
@@ -641,17 +1092,90 @@ export const LiveScoringView: React.FC<LiveScoringViewProps> = ({
       flashNotice('This match is abandoned and read-only.', 'error');
       return;
     }
-    const ballId = editingBall.id;
+    const target = editingBall;
+    const confirmedIssues = deleteConfirmConfirmedIssues;
     setEditBallError('');
     const res = await runExclusiveWrite(async () => {
       return await db.transaction('rw', [db.matches, db.deliveries], async () => {
         const latest = await db.matches.get(match.id);
         if (!latest || !isMatchWritable(latest.status)) {
-          return 'abandoned' as const;
+          return { status: 'abandoned' as const };
         }
-        await db.deliveries.delete(ballId);
+        const meta = latest.inningsMeta[target.inningsNumber];
+        if (!meta) {
+          return { status: 'error' as const, message: 'Innings metadata is missing.' };
+        }
+        const allLatest = await db.deliveries
+          .where('matchId')
+          .equals(match.id)
+          .toArray();
+        const oldInningsEvents = allLatest
+          .filter((d) => d.inningsNumber === target.inningsNumber)
+          .sort((a, b) => a.sequence - b.sequence || a.timestamp - b.timestamp);
+        const candidateEvents = oldInningsEvents.filter((d) => d.id !== target.id);
+        const inn2Count = allLatest.filter((d) => d.inningsNumber === 2).length;
+        const sides = getMatchSidesForInnings(latest, target.inningsNumber);
+        const extPen = getExternalFieldingPenaltyRuns(allLatest, target.inningsNumber);
+        const inn1Total =
+          target.inningsNumber === 2
+            ? computeInnings(
+                latest.inningsMeta[1],
+                allLatest,
+                getMatchSidesForInnings(latest, 1).battingSide,
+                latest.config,
+                playerNameMap,
+                undefined,
+                getExternalFieldingPenaltyRuns(allLatest, 1)
+              ).totalRuns
+            : 0;
+
+        const recon = reconstructInningsDeliveries(
+          meta,
+          oldInningsEvents,
+          candidateEvents,
+          sides.battingSide,
+          latest.config,
+          {
+            playerNameMap,
+            target: target.inningsNumber === 2 ? inn1Total + 1 : undefined,
+            externalPenaltyRuns: extPen,
+            editedSequence: target.sequence,
+            innings2DeliveryCount: target.inningsNumber === 1 ? inn2Count : undefined,
+          }
+        );
+
+        const blockingError = recon.issues.find((i) => i.severity === 'error');
+        if (blockingError) {
+          return { status: 'error' as const, message: blockingError.message };
+        }
+        const needsConfirm = recon.issues.some((i) => i.severity === 'confirm');
+        if (needsConfirm && !confirmedIssues) {
+          return {
+            status: 'error' as const,
+            message:
+              'Deleting this ball affects downstream deliveries. Confirm the downstream impact checkbox before deleting.',
+          };
+        }
+
+        await db.deliveries.delete(target.id);
+        const changedIds = new Set(recon.changedDeliveryIds);
+        const changedDownstream = recon.events
+          .filter((ev) => changedIds.has(ev.id))
+          .map((ev) => stripDerivedDeliveryFields(ev));
+        if (changedDownstream.length > 0) {
+          await db.deliveries.bulkPut(changedDownstream);
+        }
+
+        const remainingCount = await db.deliveries
+          .where('matchId')
+          .equals(match.id)
+          .count();
+        const unlocked = maybeClearRulesLockedAt(latest, remainingCount);
+        if (unlocked !== latest) {
+          await db.matches.put(unlocked);
+        }
         await refreshMatchSummary(match.id);
-        return 'deleted' as const;
+        return { status: 'deleted' as const };
       });
     }, 'Failed to delete delivery. Please try again.');
 
@@ -660,17 +1184,24 @@ export const LiveScoringView: React.FC<LiveScoringViewProps> = ({
       setEditBallError('Failed to delete delivery. Please try again.');
       return;
     }
-    if (res.value === 'abandoned') {
+    if (res.value.status === 'abandoned') {
       setDeleteBallConfirm(false);
       setEditBallError('This match is abandoned and read-only.');
       flashNotice('This match is abandoned and read-only.', 'error');
       return;
     }
+    if (res.value.status === 'error') {
+      setDeleteBallConfirm(false);
+      setEditBallError(res.value.message);
+      flashNotice(res.value.message, 'error');
+      return;
+    }
     clearTransientCreaseState();
     setDeleteBallConfirm(false);
+    setDeleteConfirmConfirmedIssues(false);
     setEditingBall(null);
     setEditBallError('');
-    flashNotice('Delivery removed.');
+    flashNotice('Delivery removed & score recalculated.');
   };
 
   const ballsLeft = activeInnings.requiredBalls;
@@ -709,14 +1240,25 @@ export const LiveScoringView: React.FC<LiveScoringViewProps> = ({
           {match.title} · {match.config.oversPerInnings} ov · {match.mode === 'casual' ? 'Casual' : 'Team'}
         </div>
 
-        <button
-          type="button"
-          onClick={onOpenScorecard}
-          className="inline-flex items-center gap-1.5 min-h-[40px] px-3 rounded-xl border border-[#DFE4E1] dark:border-[#23302A] bg-white dark:bg-[#131B17] text-xs font-medium text-[#111815] dark:text-[#F1F5F3]"
-        >
-          <ClipboardList className="w-4 h-4" />
-          <span>Scorecard</span>
-        </button>
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            disabled={isSaving}
+            onClick={openRulesModal}
+            className="inline-flex items-center gap-1.5 min-h-[40px] px-3 rounded-xl border border-[#DFE4E1] dark:border-[#23302A] bg-white dark:bg-[#131B17] text-xs font-medium text-[#111815] dark:text-[#F1F5F3] disabled:opacity-60"
+          >
+            <SlidersHorizontal className="w-4 h-4" />
+            <span>Rules</span>
+          </button>
+          <button
+            type="button"
+            onClick={onOpenScorecard}
+            className="inline-flex items-center gap-1.5 min-h-[40px] px-3 rounded-xl border border-[#DFE4E1] dark:border-[#23302A] bg-white dark:bg-[#131B17] text-xs font-medium text-[#111815] dark:text-[#F1F5F3]"
+          >
+            <ClipboardList className="w-4 h-4" />
+            <span>Scorecard</span>
+          </button>
+        </div>
       </div>
 
       {uiNotice && (
@@ -771,31 +1313,45 @@ export const LiveScoringView: React.FC<LiveScoringViewProps> = ({
             </div>
 
             {/* Chase Target / 1st Innings Summary */}
-            <div className="mt-4 pt-3 border-t border-white/10 flex flex-wrap items-center justify-between gap-2 text-xs text-[#B7D6C8]">
+            <div className="mt-4 pt-3 border-t border-white/10 space-y-1.5 text-xs text-[#B7D6C8]">
               {activeInningsNumber === 2 && activeInnings.target !== undefined ? (
                 <>
-                  <span>
-                    {match.status === 'completed' && match.result
-                      ? match.result.summary
-                      : `Need ${activeInnings.requiredRuns} off ${ballsLeft} ball${ballsLeft === 1 ? '' : 's'}`}
-                  </span>
-                  {match.status !== 'completed' && (
-                    <span className="font-mono-num">
-                      RRR {(activeInnings.requiredRunRate || 0).toFixed(2)}
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span>
+                      {match.status === 'completed' && match.result
+                        ? match.result.summary
+                        : `Need ${activeInnings.requiredRuns} off ${ballsLeft} ball${ballsLeft === 1 ? '' : 's'}`}
                     </span>
-                  )}
+                    {match.status !== 'completed' && (
+                      <span className="font-mono-num">
+                        RRR {(activeInnings.requiredRunRate || 0).toFixed(2)}
+                      </span>
+                    )}
+                  </div>
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#9CC4B1]">
+                    <span>
+                      Extras: {activeInnings.extras.total} (wd {activeInnings.extras.wides}, nb {activeInnings.extras.noBalls}, b {activeInnings.extras.byes}, lb {activeInnings.extras.legByes}
+                      {activeInnings.extras.penalties > 0 ? `, pen ${activeInnings.extras.penalties}` : ''})
+                    </span>
+                    <span className="font-mono-num">
+                      {activeInnings.currentOverBalls.length > 0
+                        ? `This ov: ${activeInnings.currentOverBalls.reduce((s, b) => s + b.totalRunsThisBall, 0)}`
+                        : 'New over'}
+                    </span>
+                  </div>
                 </>
               ) : (
-                <>
+                <div className="flex flex-wrap items-center justify-between gap-2">
                   <span>
-                    Extras: {activeInnings.extras.total} (wd {activeInnings.extras.wides}, nb {activeInnings.extras.noBalls}, b {activeInnings.extras.byes}, lb {activeInnings.extras.legByes})
+                    Extras: {activeInnings.extras.total} (wd {activeInnings.extras.wides}, nb {activeInnings.extras.noBalls}, b {activeInnings.extras.byes}, lb {activeInnings.extras.legByes}
+                    {activeInnings.extras.penalties > 0 ? `, pen ${activeInnings.extras.penalties}` : ''})
                   </span>
                   <span className="font-mono-num">
                     {activeInnings.currentOverBalls.length > 0
                       ? `This ov: ${activeInnings.currentOverBalls.reduce((s, b) => s + b.totalRunsThisBall, 0)}`
                       : 'New over'}
                   </span>
-                </>
+                </div>
               )}
             </div>
 
@@ -914,16 +1470,64 @@ export const LiveScoringView: React.FC<LiveScoringViewProps> = ({
             </div>
           </div>
 
-          {/* Recent Ball Log (Desktop + scroll mobile) */}
-          {activeInnings.deliveries.length > 0 && (
+          {/* Compact Recent Balls Strip (Mobile trigger for drawer) */}
+          {(activeInnings.deliveries.length > 0 || inn1.deliveries.length > 0) && (
+            <div className="lg:hidden rounded-2xl bg-white dark:bg-[#131B17] border border-[#DFE4E1] dark:border-[#23302A] px-3.5 py-2.5 flex items-center justify-between gap-2.5 min-w-0">
+              <div className="flex items-center gap-1.5 overflow-x-auto min-w-0">
+                <span className="text-xs font-semibold text-[#526059] dark:text-[#8FA098] shrink-0 mr-1">
+                  Recent
+                </span>
+                {activeInnings.deliveries.length > 0 ? (
+                  [...activeInnings.deliveries]
+                    .reverse()
+                    .slice(0, 4)
+                    .map((d) => (
+                      <span
+                        key={d.event.id}
+                        className={`min-w-[30px] text-center px-1.5 py-0.5 rounded-md border font-mono-num font-bold text-[11px] shrink-0 ${badgeClass(
+                          d.badgeLabel
+                        )}`}
+                      >
+                        {d.badgeLabel}
+                      </span>
+                    ))
+                ) : (
+                  <span className="text-xs text-[#526059] dark:text-[#8FA098] truncate">
+                    1st Inn: {inn1.deliveries.length} balls
+                  </span>
+                )}
+              </div>
+              <button
+                type="button"
+                disabled={isSaving}
+                onClick={() => setRecentDrawerOpen(true)}
+                className="min-h-[34px] px-3 rounded-lg border border-[#DFE4E1] dark:border-[#23302A] bg-[#F4F6F5] dark:bg-[#0B110E] text-xs font-semibold text-[#0E6B47] dark:text-[#22A06B] shrink-0 disabled:opacity-60"
+              >
+                View all ({deliveries.length})
+              </button>
+            </div>
+          )}
+
+          {/* Recent Ball Log (Desktop inline + View all drawer trigger) */}
+          {(activeInnings.deliveries.length > 0 || inn1.deliveries.length > 0) && (
             <div className="rounded-2xl bg-white dark:bg-[#131B17] border border-[#DFE4E1] dark:border-[#23302A] p-4 hidden lg:block">
-              <div className="flex items-center justify-between mb-2">
+              <div className="flex items-center justify-between gap-2 mb-2">
                 <h3 className="text-xs font-semibold text-[#526059] dark:text-[#8FA098]">
                   {isAbandoned ? 'Recent Balls (read-only)' : 'Recent Balls (tap to edit or correct)'}
                 </h3>
-                <span className="text-xs text-[#526059] dark:text-[#8FA098]">
-                  {activeInnings.deliveries.length} events saved
-                </span>
+                <div className="flex items-center gap-2.5 shrink-0">
+                  <span className="text-xs text-[#526059] dark:text-[#8FA098]">
+                    {activeInnings.deliveries.length} events saved
+                  </span>
+                  <button
+                    type="button"
+                    disabled={isSaving}
+                    onClick={() => setRecentDrawerOpen(true)}
+                    className="text-xs font-semibold text-[#0E6B47] dark:text-[#22A06B] hover:underline disabled:opacity-60"
+                  >
+                    View all
+                  </button>
+                </div>
               </div>
               <div className="divide-y divide-[#DFE4E1] dark:divide-[#23302A] max-h-52 overflow-y-auto">
                 {[...activeInnings.deliveries].reverse().slice(0, 12).map((d) => (
@@ -1021,14 +1625,47 @@ export const LiveScoringView: React.FC<LiveScoringViewProps> = ({
                 >
                   View Full Scorecard
                 </button>
-                <button
-                  type="button"
-                  disabled={isSaving}
-                  onClick={handleUndo}
-                  className="w-full min-h-[44px] rounded-xl border border-[#DFE4E1] dark:border-[#23302A] text-sm font-medium text-[#111815] dark:text-[#F1F5F3] disabled:opacity-60"
-                >
-                  Undo Last Ball
-                </button>
+                {isActiveInningsDeclared ? (
+                  <>
+                    <button
+                      type="button"
+                      disabled={isSaving}
+                      onClick={handleReopenDeclaredInnings}
+                      className="w-full min-h-[44px] rounded-xl border border-[#0E6B47]/40 dark:border-[#22A06B]/40 text-[#0E6B47] dark:text-[#22A06B] text-sm font-semibold disabled:opacity-60"
+                    >
+                      Reopen Innings (Keep Balls)
+                    </button>
+                    {activeInnings.deliveries.length > 0 && (
+                      <button
+                        type="button"
+                        disabled={isSaving}
+                        onClick={handleUndo}
+                        className="w-full min-h-[44px] rounded-xl border border-[#DFE4E1] dark:border-[#23302A] text-sm font-medium text-[#111815] dark:text-[#F1F5F3] disabled:opacity-60"
+                      >
+                        Undo Last Ball &amp; Reopen
+                      </button>
+                    )}
+                    {canRollbackInn2 && (
+                      <button
+                        type="button"
+                        disabled={isSaving}
+                        onClick={() => setRollbackInn2Confirm(true)}
+                        className="w-full min-h-[44px] rounded-xl border border-[#DFE4E1] dark:border-[#23302A] text-sm font-medium text-[#526059] dark:text-[#8FA098] disabled:opacity-60"
+                      >
+                        Return to Innings Break
+                      </button>
+                    )}
+                  </>
+                ) : (
+                  <button
+                    type="button"
+                    disabled={isSaving}
+                    onClick={handleUndo}
+                    className="w-full min-h-[44px] rounded-xl border border-[#DFE4E1] dark:border-[#23302A] text-sm font-medium text-[#111815] dark:text-[#F1F5F3] disabled:opacity-60"
+                  >
+                    Undo Last Ball
+                  </button>
+                )}
               </div>
             </div>
           ) : match.status === 'innings-break' && !match.inningsMeta[2] ? (
@@ -1105,14 +1742,37 @@ export const LiveScoringView: React.FC<LiveScoringViewProps> = ({
               >
                 Start 2nd Innings
               </button>
-              <button
-                type="button"
-                disabled={isSaving}
-                onClick={handleUndo}
-                className="w-full min-h-[42px] rounded-xl border border-[#DFE4E1] dark:border-[#23302A] text-xs font-medium text-[#526059] dark:text-[#8FA098] disabled:opacity-60"
-              >
-                Undo last ball of 1st innings
-              </button>
+              {match.inningsMeta[1]?.declared ? (
+                <div className="space-y-2">
+                  <button
+                    type="button"
+                    disabled={isSaving}
+                    onClick={handleReopenDeclaredInnings}
+                    className="w-full min-h-[42px] rounded-xl border border-[#0E6B47]/40 dark:border-[#22A06B]/40 text-[#0E6B47] dark:text-[#22A06B] text-xs font-semibold disabled:opacity-60"
+                  >
+                    Reopen Innings (Keep Balls)
+                  </button>
+                  {inn1.deliveries.length > 0 && (
+                    <button
+                      type="button"
+                      disabled={isSaving}
+                      onClick={handleUndo}
+                      className="w-full min-h-[42px] rounded-xl border border-[#DFE4E1] dark:border-[#23302A] text-xs font-medium text-[#526059] dark:text-[#8FA098] disabled:opacity-60"
+                    >
+                      Undo Last Ball &amp; Reopen
+                    </button>
+                  )}
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  disabled={isSaving}
+                  onClick={handleUndo}
+                  className="w-full min-h-[42px] rounded-xl border border-[#DFE4E1] dark:border-[#23302A] text-xs font-medium text-[#526059] dark:text-[#8FA098] disabled:opacity-60"
+                >
+                  Undo last ball of 1st innings
+                </button>
+              )}
             </div>
           ) : (
             <div className="rounded-2xl bg-white dark:bg-[#131B17] border border-[#DFE4E1] dark:border-[#23302A] p-4 space-y-3">
@@ -1188,26 +1848,30 @@ export const LiveScoringView: React.FC<LiveScoringViewProps> = ({
                     { id: 'bye', label: 'Bye' },
                     { id: 'leg-bye', label: 'Leg Bye' },
                   ] as const
-                ).map((ext) => (
-                  <button
-                    key={ext.id}
-                    type="button"
-                    disabled={isSaving}
-                    onClick={() => openExtraSheet(ext.id)}
-                    className="min-h-[48px] rounded-xl bg-[#B45309]/10 hover:bg-[#B45309]/20 border border-[#B45309]/30 text-[#B45309] dark:text-[#F59E0B] text-xs font-semibold active:scale-[0.97] transition-transform disabled:opacity-60"
-                  >
-                    {ext.label}
-                  </button>
-                ))}
+                ).map((ext) => {
+                  const allowed = isExtraAllowedByRules(ext.id, match.config);
+                  return (
+                    <button
+                      key={ext.id}
+                      type="button"
+                      disabled={isSaving || !allowed}
+                      title={!allowed ? `${ext.label} disabled by match rules` : undefined}
+                      onClick={() => openExtraSheet(ext.id)}
+                      className="min-h-[48px] rounded-xl bg-[#B45309]/10 hover:bg-[#B45309]/20 border border-[#B45309]/30 text-[#B45309] dark:text-[#F59E0B] text-xs font-semibold active:scale-[0.97] transition-transform disabled:opacity-40 disabled:cursor-not-allowed"
+                    >
+                      {ext.label}
+                    </button>
+                  );
+                })}
               </div>
 
               {/* Utility Controls */}
               <div className="grid grid-cols-3 gap-2 pt-2 border-t border-[#DFE4E1] dark:border-[#23302A]">
                 <button
                   type="button"
-                  disabled={isSaving}
+                  disabled={isSaving || !effStrikerId || !effNonStrikerId}
                   onClick={() => setManualSwapForSeq(isSwapped ? null : lastSeq)}
-                  className="min-h-[44px] px-2 rounded-xl border border-[#DFE4E1] dark:border-[#23302A] text-xs font-medium text-[#111815] dark:text-[#F1F5F3] flex items-center justify-center gap-1.5 disabled:opacity-60"
+                  className="min-h-[44px] px-2 rounded-xl border border-[#DFE4E1] dark:border-[#23302A] text-xs font-medium text-[#111815] dark:text-[#F1F5F3] flex items-center justify-center gap-1.5 disabled:opacity-50"
                 >
                   <ArrowLeftRight className="w-3.5 h-3.5" />
                   <span>Swap</span>
@@ -1232,24 +1896,41 @@ export const LiveScoringView: React.FC<LiveScoringViewProps> = ({
               </div>
 
               {/* Secondary Match Actions */}
-              <div className="flex items-center justify-between gap-2 pt-1 text-xs">
-                <button
-                  type="button"
-                  disabled={isSaving}
-                  onClick={() => setDeclareConfirm(true)}
-                  className="min-h-[36px] px-2 text-[#526059] dark:text-[#8FA098] hover:text-[#111815] dark:hover:text-[#F1F5F3] font-medium inline-flex items-center gap-1 disabled:opacity-60"
-                >
-                  <Flag className="w-3.5 h-3.5" />
-                  <span>End innings</span>
-                </button>
-                <button
-                  type="button"
-                  disabled={isSaving}
-                  onClick={() => setEndMatchConfirm(true)}
-                  className="min-h-[36px] px-2 text-[#526059] dark:text-[#8FA098] hover:text-[#C02E2E] dark:hover:text-[#EF5350] font-medium disabled:opacity-60"
-                >
-                  Abandon match
-                </button>
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-1 text-xs">
+                <div className="flex items-center gap-2">
+                  {effectiveConfig.allowDeclarations && (
+                    <button
+                      type="button"
+                      disabled={isSaving}
+                      onClick={() => setDeclareConfirm(true)}
+                      className="min-h-[36px] px-2 text-[#526059] dark:text-[#8FA098] hover:text-[#111815] dark:hover:text-[#F1F5F3] font-medium inline-flex items-center gap-1 disabled:opacity-60"
+                    >
+                      <Flag className="w-3.5 h-3.5" />
+                      <span>End innings</span>
+                    </button>
+                  )}
+                  {canRollbackInn2 && (
+                    <button
+                      type="button"
+                      disabled={isSaving}
+                      onClick={() => setRollbackInn2Confirm(true)}
+                      className="min-h-[36px] px-2 text-[#B45309] dark:text-[#F59E0B] hover:opacity-80 font-medium inline-flex items-center gap-1 disabled:opacity-60"
+                    >
+                      <ArrowLeft className="w-3.5 h-3.5" />
+                      <span>Return to Innings Break</span>
+                    </button>
+                  )}
+                </div>
+                {effectiveConfig.allowAbandonment && (
+                  <button
+                    type="button"
+                    disabled={isSaving}
+                    onClick={() => setEndMatchConfirm(true)}
+                    className="min-h-[36px] px-2 text-[#526059] dark:text-[#8FA098] hover:text-[#C02E2E] dark:hover:text-[#EF5350] font-medium disabled:opacity-60"
+                  >
+                    Abandon match
+                  </button>
+                )}
               </div>
             </div>
           )}
@@ -1440,7 +2121,7 @@ export const LiveScoringView: React.FC<LiveScoringViewProps> = ({
                   onChange={(e) => handleDismissalTypeChange(e.target.value as DismissalType)}
                   className="w-full min-h-[44px] px-3 rounded-xl bg-[#F4F6F5] dark:bg-[#0B110E] border border-[#DFE4E1] dark:border-[#23302A] text-sm"
                 >
-                  {getAvailableDismissalOptions(Boolean(activeInnings.nextBallIsFreeHit)).map((dt) => (
+                  {availableDismissals.map((dt) => (
                     <option key={dt} value={dt}>
                       {DISMISSAL_LABELS[dt]}
                       {activeInnings.nextBallIsFreeHit && isNonDeliveryDismissal(dt)
@@ -1537,8 +2218,8 @@ export const LiveScoringView: React.FC<LiveScoringViewProps> = ({
                         <option value="">None (bat runs)</option>
                         <option value="wide">Wide</option>
                         <option value="no-ball">No Ball</option>
-                        <option value="bye">Bye</option>
-                        <option value="leg-bye">Leg Bye</option>
+                        {effectiveConfig.allowByes && <option value="bye">Bye</option>}
+                        {effectiveConfig.allowLegByes && <option value="leg-bye">Leg Bye</option>}
                       </select>
                     </div>
                   </div>
@@ -1703,156 +2384,50 @@ export const LiveScoringView: React.FC<LiveScoringViewProps> = ({
         </div>
       )}
 
-      {/* Edit / Correct Delivery Modal */}
-      {editingBall && (
-        <div
-          className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/55 backdrop-blur-xs"
-          onClick={() => {
-            if (!isSaving && !deleteBallConfirm) {
-              setEditingBall(null);
-              setEditBallError('');
-            }
-          }}
-        >
-          <div
-            onClick={(e) => e.stopPropagation()}
-            className="w-full sm:max-w-md rounded-t-3xl sm:rounded-2xl bg-white dark:bg-[#131B17] border border-[#DFE4E1] dark:border-[#23302A] p-6 pb-8 sm:pb-6 space-y-4"
-          >
-            <div className="flex items-center justify-between">
-              <h3 className="font-display text-2xl font-bold">Correct Delivery #{editingBall.sequence}</h3>
-              <button
-                type="button"
-                disabled={isSaving}
-                onClick={() => {
-                  if (!isSaving) {
-                    setEditingBall(null);
-                    setEditBallError('');
-                    setDeleteBallConfirm(false);
-                  }
-                }}
-                className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-xl disabled:opacity-60"
-              >
-                <X className="w-5 h-5" />
-              </button>
-            </div>
+      <RecentBallsDrawer
+        open={recentDrawerOpen}
+        defaultInnings={activeInningsNumber}
+        inn1={inn1}
+        inn2={inn2}
+        inn1Label={inn1Sides.battingSide.shortCode}
+        inn2Label={inn2 ? inn2Sides.battingSide.shortCode : undefined}
+        playerNameMap={playerNameMap}
+        isReadOnly={isAbandoned}
+        isBusy={isSaving}
+        badgeClass={badgeClass}
+        onClose={() => setRecentDrawerOpen(false)}
+        onEditBall={openEditBall}
+        onDeleteBall={handleRequestDeleteFromDrawer}
+      />
 
-            {editBallError && (
-              <div
-                role="alert"
-                className="rounded-xl border border-[#C02E2E]/40 bg-[#C02E2E]/10 px-3 py-2 text-xs font-medium text-[#C02E2E] dark:text-[#FCA5A5]"
-              >
-                {editBallError}
-              </div>
-            )}
-
-            <div className="grid grid-cols-2 gap-3">
-              <div>
-                <label className="block text-xs font-medium text-[#526059] dark:text-[#8FA098] mb-1">
-                  Bat runs
-                </label>
-                <input
-                  type="number"
-                  min={0}
-                  max={MAX_EDIT_RUNS}
-                  step={1}
-                  disabled={
-                    isSaving ||
-                    editingBall.extraType === 'wide' ||
-                    editingBall.extraType === 'bye' ||
-                    editingBall.extraType === 'leg-bye'
-                  }
-                  value={Number.isFinite(editingBall.batRuns) ? editingBall.batRuns : ''}
-                  onChange={(e) => {
-                    setEditBallError('');
-                    setEditingBall({
-                      ...editingBall,
-                      batRuns: e.target.value === '' ? 0 : Number(e.target.value),
-                    });
-                  }}
-                  className="w-full min-h-[44px] px-3 rounded-xl bg-[#F4F6F5] dark:bg-[#0B110E] border border-[#DFE4E1] dark:border-[#23302A] font-mono-num disabled:opacity-50"
-                />
-              </div>
-              <div>
-                <label className="block text-xs font-medium text-[#526059] dark:text-[#8FA098] mb-1">
-                  Extra type
-                </label>
-                <select
-                  disabled={isSaving}
-                  value={editingBall.extraType || ''}
-                  onChange={(e) => {
-                    setEditBallError('');
-                    setEditingBall(
-                      applyEditExtraTypeChange(
-                        editingBall,
-                        (e.target.value || undefined) as ExtraType | undefined
-                      )
-                    );
-                  }}
-                  className="w-full min-h-[44px] px-3 rounded-xl bg-[#F4F6F5] dark:bg-[#0B110E] border border-[#DFE4E1] dark:border-[#23302A] text-sm disabled:opacity-60"
-                >
-                  <option value="">None</option>
-                  <option value="wide">Wide</option>
-                  <option value="no-ball">No Ball</option>
-                  <option value="bye">Bye</option>
-                  <option value="leg-bye">Leg Bye</option>
-                </select>
-              </div>
-            </div>
-
-            <div>
-              <label className="block text-xs font-medium text-[#526059] dark:text-[#8FA098] mb-1">
-                Extra runs (additional on wd/nb, or total b/lb)
-              </label>
-              <input
-                type="number"
-                min={editingBall.extraType === 'bye' || editingBall.extraType === 'leg-bye' ? 1 : 0}
-                max={MAX_EDIT_RUNS}
-                step={1}
-                disabled={isSaving || !editingBall.extraType}
-                value={Number.isFinite(editingBall.extraRuns) ? editingBall.extraRuns : ''}
-                onChange={(e) => {
-                  setEditBallError('');
-                  setEditingBall({
-                    ...editingBall,
-                    extraRuns: e.target.value === '' ? 0 : Number(e.target.value),
-                  });
-                }}
-                className="w-full min-h-[44px] px-3 rounded-xl bg-[#F4F6F5] dark:bg-[#0B110E] border border-[#DFE4E1] dark:border-[#23302A] font-mono-num disabled:opacity-50"
-              />
-              {editingBall.extraType === 'no-ball' && (
-                <p className="mt-1 text-[11px] text-[#526059] dark:text-[#8FA098]">
-                  Enter either bat runs or running bye extra runs on a no-ball (not both at once).
-                </p>
-              )}
-            </div>
-
-            <div className="flex gap-2.5 pt-2">
-              <button
-                type="button"
-                disabled={isSaving}
-                onClick={() => setDeleteBallConfirm(true)}
-                className="min-h-[44px] px-4 rounded-xl border border-[#C02E2E]/40 text-[#C02E2E] dark:text-[#EF5350] text-sm font-medium inline-flex items-center gap-1.5 disabled:opacity-60"
-              >
-                <Trash2 className="w-4 h-4" />
-                <span>Delete</span>
-              </button>
-              <button
-                type="button"
-                disabled={isSaving}
-                onClick={handleSaveEditedBall}
-                className="flex-1 min-h-[44px] rounded-xl bg-[#0E6B47] dark:bg-[#22A06B] text-white text-sm font-semibold disabled:opacity-60"
-              >
-                Save Correction
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
+      <EditDeliveryModal
+        open={Boolean(editingBall)}
+        match={match}
+        allDeliveries={deliveries}
+        targetBall={editingBall}
+        playerMap={playerMap}
+        playerNameMap={playerNameMap}
+        inn1TotalRuns={inn1.totalRuns}
+        isSaving={isSaving}
+        externalError={editBallError}
+        onClose={() => {
+          setEditingBall(null);
+          setEditBallError('');
+          setDeleteBallConfirm(false);
+          setDeleteConfirmConfirmedIssues(false);
+        }}
+        onSave={handleSaveEditedBall}
+        onRequestDelete={(ball, confirmedIssues) => {
+          setEditingBall(ball);
+          setDeleteConfirmConfirmedIssues(confirmedIssues);
+          setDeleteBallConfirm(true);
+        }}
+      />
 
       <ConfirmModal
         open={deleteBallConfirm}
         title="Delete this delivery?"
-        message={`Delivery #${editingBall?.sequence ?? ''} will be removed and match scores will be recalculated.`}
+        message={`Delivery #${editingBall?.sequence ?? ''} will be removed and downstream deliveries and match scores will be recalculated atomically.`}
         confirmLabel="Delete Delivery"
         destructive
         busy={isSaving}
@@ -1886,6 +2461,100 @@ export const LiveScoringView: React.FC<LiveScoringViewProps> = ({
           if (!isSaving) setEndMatchConfirm(false);
         }}
       />
+
+      <ConfirmModal
+        open={rollbackInn2Confirm}
+        title="Return to innings break?"
+        message="The 2nd innings has no deliveries yet. Returning to innings break will preserve the 1st innings and target, and let you edit the 2nd-innings openers and bowler."
+        confirmLabel="Return to Innings Break"
+        busy={isSaving}
+        onConfirm={handleRollbackSecondInnings}
+        onCancel={() => {
+          if (!isSaving) setRollbackInn2Confirm(false);
+        }}
+      />
+
+      {/* Match Rules Modal (editable only while unlocked pre-scoring) */}
+      {rulesModalOpen && draftRulesConfig && (
+        <div
+          className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/55 backdrop-blur-xs"
+          onClick={() => {
+            if (!isSaving) setRulesModalOpen(false);
+          }}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full sm:max-w-2xl max-h-[90dvh] flex flex-col rounded-t-3xl sm:rounded-2xl bg-[#F4F6F5] dark:bg-[#0B110E] border border-[#DFE4E1] dark:border-[#23302A] overflow-hidden"
+          >
+            <div className="px-5 py-4 bg-white dark:bg-[#131B17] border-b border-[#DFE4E1] dark:border-[#23302A] flex items-center justify-between gap-3 shrink-0">
+              <div>
+                <h3 className="font-display text-2xl font-bold text-[#111815] dark:text-[#F1F5F3] leading-none">
+                  Match Rules
+                </h3>
+                <p className="text-xs text-[#526059] dark:text-[#8FA098] mt-1">
+                  {rulesLocked ? 'View-only' : 'Editable before the first ball is recorded'}
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={isSaving}
+                onClick={() => {
+                  if (!isSaving) setRulesModalOpen(false);
+                }}
+                className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-xl disabled:opacity-60"
+                aria-label="Close match rules"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="p-4 sm:p-5 overflow-y-auto space-y-4">
+              {rulesError && (
+                <div
+                  role="alert"
+                  className="rounded-xl bg-[#C02E2E]/10 border border-[#C02E2E]/25 px-3.5 py-2.5 text-xs font-medium text-[#C02E2E] dark:text-[#EF5350]"
+                >
+                  {rulesError}
+                </div>
+              )}
+              <MatchRulesEditor
+                value={rulesLocked ? getEffectiveMatchConfig(match.config) : draftRulesConfig}
+                onChange={(next) => {
+                  setRulesError('');
+                  setDraftRulesConfig(next);
+                }}
+                readOnly={rulesLocked}
+                disabled={isSaving}
+                lockReason={rulesLockReason}
+                minPlayersPerSide={maxSquadCount}
+              />
+            </div>
+
+            <div className="px-5 py-3.5 bg-white dark:bg-[#131B17] border-t border-[#DFE4E1] dark:border-[#23302A] flex items-center justify-end gap-2.5 shrink-0">
+              <button
+                type="button"
+                disabled={isSaving}
+                onClick={() => {
+                  if (!isSaving) setRulesModalOpen(false);
+                }}
+                className="min-h-[44px] px-4 rounded-xl border border-[#DFE4E1] dark:border-[#23302A] text-sm font-medium text-[#111815] dark:text-[#F1F5F3] disabled:opacity-60"
+              >
+                {rulesLocked ? 'Close' : 'Cancel'}
+              </button>
+              {!rulesLocked && (
+                <button
+                  type="button"
+                  disabled={isSaving}
+                  onClick={handleSaveMatchRules}
+                  className="min-h-[44px] px-5 rounded-xl bg-[#0E6B47] hover:bg-[#0A5739] dark:bg-[#22A06B] text-white text-sm font-semibold disabled:opacity-60"
+                >
+                  {isSaving ? 'Saving...' : 'Save Rules'}
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

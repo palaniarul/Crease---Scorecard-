@@ -3,15 +3,25 @@ import type {
   DeliveryEvent,
   DismissalType,
   ExtraType,
+  InningsStateMeta,
+  Match,
+  MatchConfig,
   MatchStatus,
   OverSummary,
   WicketInfo,
 } from '../types/cricket';
 import {
+  DEFAULT_DISMISSAL_RULES,
+  DELIVERY_RUNS_MAX,
   DISMISSAL_LABELS,
   FREE_HIT_ALLOWED_DISMISSALS,
   NON_DELIVERY_MATCH_EVENTS,
+  getEffectiveMatchConfig,
+  isDismissalAllowedByRules,
+  isDismissalAllowedOnBall,
   isDismissalAllowedOnFreeHit,
+  isMatchRulesLocked,
+  validateDeliveryExtras,
 } from '../engine/scoring';
 
 export const DISMISSAL_OPTIONS: DismissalType[] = [
@@ -173,9 +183,17 @@ export function buildWicketDeliveryPayload(
     isFreeHit: boolean;
     strikerId: string;
     nextBatterId?: string;
+    config?: MatchConfig;
   }
 ): { ok: true; payload: WicketDeliveryPayload } | { ok: false; error: string } {
   const { dismissalType } = form;
+
+  if (context.config && !isDismissalAllowedByRules(dismissalType, context.config)) {
+    return {
+      ok: false,
+      error: `${DISMISSAL_LABELS[dismissalType]} is disabled by this match's rules.`,
+    };
+  }
 
   if (context.isFreeHit && !isDismissalSelectableOnFreeHit(dismissalType, true)) {
     return { ok: false, error: getFreeHitDisallowedMessage(dismissalType) };
@@ -318,75 +336,158 @@ export function clampEditRuns(raw: number | string, maxRuns = MAX_EDIT_RUNS): nu
 }
 
 /**
- * Strips computed/derived display properties (such as `isFreeHit`) before storing
- * a `DeliveryEvent` back into IndexedDB.
+ * Strips computed/derived display properties (such as `isFreeHit`) and normalizes
+ * zero/empty optional Phase 4C/4D fields so persisted DeliveryEvent records stay compact
+ * and strictly pass backup v3 validation.
  */
 export function stripDerivedDeliveryFields(event: DeliveryEvent): DeliveryEvent {
   const { isFreeHit: _derivedFreeHit, ...raw } = event;
-  return raw;
+  const clean: DeliveryEvent = { ...raw };
+
+  if (!clean.extraType) {
+    delete clean.extraType;
+  }
+  if (!clean.noBallExtraRuns || clean.extraType !== 'no-ball') {
+    delete clean.noBallExtraType;
+    delete clean.noBallExtraRuns;
+  }
+  if (!clean.overthrowRuns) {
+    delete clean.overthrowRuns;
+    delete clean.overthrowIsBoundary;
+    delete clean.crossedBeforeThrow;
+  } else if (!clean.overthrowIsBoundary) {
+    delete clean.overthrowIsBoundary;
+    delete clean.crossedBeforeThrow;
+  }
+  if (!clean.penaltyRuns) {
+    delete clean.penaltyRuns;
+    delete clean.penaltyAwardedTo;
+  }
+  if (!clean.swapStrikeBefore) {
+    delete clean.swapStrikeBefore;
+  }
+  if (!clean.manualBowler) {
+    delete clean.manualBowler;
+  }
+  if (!clean.manualIncomingBatterId) {
+    delete clean.manualIncomingBatterId;
+    delete clean.manualIncomingBatterEnd;
+  }
+  if (clean.wicket) {
+    const w: WicketInfo = { ...clean.wicket };
+    if (!supportsFielderSelection(w.dismissalType) || !w.fielderId) {
+      delete w.fielderId;
+    }
+    if (w.dismissalType !== 'run-out') {
+      delete w.crossed;
+    } else {
+      w.crossed = Boolean(w.crossed);
+    }
+    if (!w.nextBatterId) {
+      delete w.nextBatterId;
+    }
+    clean.wicket = w;
+  } else {
+    delete clean.wicket;
+  }
+
+  return clean;
 }
 
 /**
- * Validates and normalizes an edited delivery event without changing the documented
- * no-ball model or silently discarding valid runs.
+ * Validates and normalizes an edited delivery event across runs, extras, no-ball
+ * mutual exclusivity, MCC Law 19.8 overthrows, penalty runs, wicket fields, and
+ * optional MatchConfig rules. Never silently discards invalid user input.
  */
 export function normalizeEditedDelivery(
-  event: DeliveryEvent
+  event: DeliveryEvent,
+  config?: MatchConfig
 ): { ok: true; event: DeliveryEvent } | { ok: false; error: string } {
-  const clean = stripDerivedDeliveryFields(event);
+  const { isFreeHit: _ignored, ...raw } = event;
 
-  const batCheck = validateDeliveryRunCount(clean.batRuns, 'Bat runs', {
+  const batCheck = validateDeliveryRunCount(raw.batRuns, 'Bat runs', {
     min: 0,
     max: MAX_EDIT_RUNS,
   });
   if (!batCheck.ok) return batCheck;
 
-  const extraCheck = validateDeliveryRunCount(clean.extraRuns, 'Extra runs', {
+  const extraCheck = validateDeliveryRunCount(raw.extraRuns, 'Extra runs', {
     min: 0,
     max: MAX_EDIT_RUNS,
   });
   if (!extraCheck.ok) return extraCheck;
 
-  switch (clean.extraType) {
-    case undefined: {
-      if (clean.extraRuns > 0) {
-        return { ok: false, error: 'Extra runs must be 0 when Extra type is None.' };
-      }
-      return { ok: true, event: { ...clean, extraType: undefined, extraRuns: 0 } };
+  const extrasValidation = validateDeliveryExtras({
+    batRuns: raw.batRuns,
+    extraType: raw.extraType,
+    extraRuns: raw.extraRuns,
+    noBallExtraType: raw.noBallExtraType,
+    noBallExtraRuns: raw.noBallExtraRuns,
+    overthrowRuns: raw.overthrowRuns,
+    overthrowIsBoundary: raw.overthrowIsBoundary,
+    crossedBeforeThrow: raw.crossedBeforeThrow,
+    penaltyRuns: raw.penaltyRuns,
+    penaltyAwardedTo: raw.penaltyAwardedTo,
+  });
+  if (!extrasValidation.valid) {
+    return { ok: false, error: extrasValidation.error || 'Invalid delivery extras.' };
+  }
+
+  if (config) {
+    const effective = getEffectiveMatchConfig(config);
+    if (raw.extraType && !isExtraAllowedByRules(raw.extraType, config)) {
+      return {
+        ok: false,
+        error: `${raw.extraType.replace('-', ' ')} extras are disabled by this match's rules.`,
+      };
     }
-    case 'wide': {
-      if (clean.batRuns > 0) {
-        return { ok: false, error: 'Bat runs must be 0 on a wide delivery.' };
-      }
-      return { ok: true, event: { ...clean, batRuns: 0 } };
+    if (raw.overthrowRuns && raw.overthrowRuns > 0 && !effective.allowOverthrows) {
+      return { ok: false, error: 'Overthrows are disabled by this match’s rules.' };
     }
-    case 'bye':
-    case 'leg-bye': {
-      if (clean.batRuns > 0) {
-        return {
-          ok: false,
-          error: `Bat runs must be 0 on a ${clean.extraType.replace('-', ' ')} delivery.`,
-        };
-      }
-      if (clean.extraRuns < 1) {
-        return {
-          ok: false,
-          error: `A ${clean.extraType.replace('-', ' ')} must record at least 1 extra run.`,
-        };
-      }
-      return { ok: true, event: { ...clean, batRuns: 0 } };
+    if (raw.penaltyRuns && raw.penaltyRuns > 0 && !effective.allowPenaltyRuns) {
+      return { ok: false, error: 'Penalty runs are disabled by this match’s rules.' };
     }
-    case 'no-ball': {
-      if (clean.batRuns > 0 && clean.extraRuns > 0) {
-        return {
-          ok: false,
-          error:
-            'On a no-ball, enter either bat runs or running bye extra runs, not both at once.',
-        };
-      }
-      return { ok: true, event: clean };
+    if (raw.wicket && !isDismissalAllowedByRules(raw.wicket.dismissalType, config)) {
+      return {
+        ok: false,
+        error: `${DISMISSAL_LABELS[raw.wicket.dismissalType]} is disabled by this match's rules.`,
+      };
     }
   }
+
+  if (raw.wicket) {
+    if (!raw.wicket.dismissedPlayerId) {
+      return { ok: false, error: 'Select the dismissed batter for this wicket.' };
+    }
+    if (
+      !canDismissNonStriker(raw.wicket.dismissalType) &&
+      raw.strikerId &&
+      raw.wicket.dismissedPlayerId !== raw.strikerId
+    ) {
+      return {
+        ok: false,
+        error: `${DISMISSAL_LABELS[raw.wicket.dismissalType]} can only dismiss the batter on strike.`,
+      };
+    }
+  }
+
+  if (!raw.extraType && raw.extraRuns > 0) {
+    return { ok: false, error: 'Extra runs cannot be recorded when Extra Type is None.' };
+  }
+  if (raw.extraType === 'wide' && raw.batRuns > 0) {
+    return { ok: false, error: 'Bat runs cannot be recorded on a wide delivery.' };
+  }
+  if ((raw.extraType === 'bye' || raw.extraType === 'leg-bye') && raw.batRuns > 0) {
+    const label = raw.extraType === 'bye' ? 'bye' : 'leg-bye';
+    return { ok: false, error: `Bat runs cannot be recorded on a ${label} delivery.` };
+  }
+  if ((raw.extraType === 'bye' || raw.extraType === 'leg-bye') && raw.extraRuns < 1) {
+    const label = raw.extraType === 'bye' ? 'Bye' : 'Leg-bye';
+    return { ok: false, error: `${label} runs must be at least 1.` };
+  }
+
+  const clean = stripDerivedDeliveryFields(raw);
+  return { ok: true, event: clean };
 }
 
 /**
@@ -397,12 +498,24 @@ export function applyEditExtraTypeChange(
   prev: DeliveryEvent,
   nextExtraType: ExtraType | undefined
 ): DeliveryEvent {
-  const base = stripDerivedDeliveryFields(prev);
+  const { isFreeHit: _ignored, ...base } = prev;
   if (!nextExtraType) {
-    return { ...base, extraType: undefined, extraRuns: 0 };
+    return {
+      ...base,
+      extraType: undefined,
+      extraRuns: 0,
+      noBallExtraType: undefined,
+      noBallExtraRuns: undefined,
+    };
   }
   if (nextExtraType === 'wide') {
-    return { ...base, extraType: 'wide', batRuns: 0 };
+    return {
+      ...base,
+      extraType: 'wide',
+      batRuns: 0,
+      noBallExtraType: undefined,
+      noBallExtraRuns: undefined,
+    };
   }
   if (nextExtraType === 'bye' || nextExtraType === 'leg-bye') {
     return {
@@ -410,10 +523,71 @@ export function applyEditExtraTypeChange(
       extraType: nextExtraType,
       batRuns: 0,
       extraRuns: base.extraRuns >= 1 ? base.extraRuns : 1,
+      noBallExtraType: undefined,
+      noBallExtraRuns: undefined,
     };
   }
   // No-ball: preserve whichever valid run field is already present without discarding it.
   return { ...base, extraType: 'no-ball' };
+}
+
+/**
+ * Builds a live DeliveryEvent with explicit scorer intent metadata:
+ * - When `isSwapped` is true, stores PRE-SWAP `strikerId` / `nonStrikerId` together
+ *   with `swapStrikeBefore: true` so replay flips ends exactly once.
+ * - Marks `manualBowler: true` when the scorer explicitly picked a bowler.
+ * - Marks `manualIncomingBatterId` / `manualIncomingBatterEnd` when filling a vacancy.
+ */
+export function buildRecordedDeliveryEvent(params: {
+  id: string;
+  matchId: string;
+  inningsNumber: 1 | 2;
+  sequence: number;
+  timestamp: number;
+  effStrikerId: string;
+  effNonStrikerId: string;
+  effBowlerId: string;
+  isSwapped: boolean;
+  manualBowler: boolean;
+  manualIncomingBatterId?: string;
+  manualIncomingBatterEnd?: 'striker' | 'non-striker';
+  batRuns: number;
+  extraType?: ExtraType;
+  extraRuns: number;
+  wicket?: DeliveryEvent['wicket'];
+  note?: string;
+}): DeliveryEvent {
+  const canSwap = Boolean(params.isSwapped && params.effStrikerId && params.effNonStrikerId);
+  const storedStrikerId = canSwap ? params.effNonStrikerId : params.effStrikerId;
+  const storedNonStrikerId = canSwap ? params.effStrikerId : params.effNonStrikerId;
+
+  const event: DeliveryEvent = {
+    id: params.id,
+    matchId: params.matchId,
+    inningsNumber: params.inningsNumber,
+    sequence: params.sequence,
+    timestamp: params.timestamp,
+    strikerId: storedStrikerId,
+    nonStrikerId: storedNonStrikerId || '',
+    bowlerId: params.effBowlerId,
+    batRuns: params.batRuns,
+    extraType: params.extraType,
+    extraRuns: params.extraRuns,
+    wicket: params.wicket,
+    note: params.note,
+  };
+
+  if (canSwap) {
+    event.swapStrikeBefore = true;
+  }
+  if (params.manualBowler) {
+    event.manualBowler = true;
+  }
+  if (params.manualIncomingBatterId) {
+    event.manualIncomingBatterId = params.manualIncomingBatterId;
+    event.manualIncomingBatterEnd = params.manualIncomingBatterEnd || 'striker';
+  }
+  return event;
 }
 
 export function getInitialInningsBreakSelection(
@@ -425,4 +599,331 @@ export function getInitialInningsBreakSelection(
   const bowlerId = bowlingPlayerIds[0] || '';
   return { strikerId, nonStrikerId, bowlerId };
 }
+
+// ============================================================
+// Phase 4D — Declared Innings Reopen, Empty 2nd-Innings Rollback & Polish
+// ============================================================
+
+export function clearInningsDeclarationMeta(meta: InningsStateMeta): InningsStateMeta {
+  const { declared: _declared, endedAt: _endedAt, ...rest } = meta;
+  return rest;
+}
+
+export type ReopenDeclaredInningsResult =
+  | { ok: true; match: Match }
+  | { ok: false; reason: 'abandoned' | 'missing' | 'not-declared' };
+
+export function buildReopenDeclaredInningsMatch(
+  latest: Match,
+  inningsNumber: 1 | 2,
+  now = Date.now()
+): ReopenDeclaredInningsResult {
+  if (!isMatchWritable(latest.status)) {
+    return { ok: false, reason: 'abandoned' };
+  }
+  const meta = latest.inningsMeta[inningsNumber];
+  if (!meta) {
+    return { ok: false, reason: 'missing' };
+  }
+  if (!meta.declared) {
+    return { ok: false, reason: 'not-declared' };
+  }
+
+  return {
+    ok: true,
+    match: {
+      ...latest,
+      inningsMeta: {
+        ...latest.inningsMeta,
+        [inningsNumber]: clearInningsDeclarationMeta(meta),
+      },
+      result: inningsNumber === 2 ? undefined : latest.result,
+      updatedAt: now,
+    },
+  };
+}
+
+export function canRollbackSecondInnings(
+  match: Pick<Match, 'status' | 'inningsMeta'>,
+  inn2DeliveryCount: number
+): boolean {
+  return (
+    isMatchWritable(match.status) &&
+    Boolean(match.inningsMeta[2]) &&
+    inn2DeliveryCount === 0
+  );
+}
+
+export interface SecondInningsDraftOpeners {
+  strikerId: string;
+  nonStrikerId: string;
+  bowlerId: string;
+}
+
+export type SecondInningsRollbackResult =
+  | { ok: true; match: Match; removedOpeners: SecondInningsDraftOpeners }
+  | { ok: false; reason: 'abandoned' | 'missing' | 'has-deliveries' };
+
+export function buildSecondInningsRollbackResult(
+  latest: Match,
+  inn2DeliveryCount: number,
+  now = Date.now()
+): SecondInningsRollbackResult {
+  if (!isMatchWritable(latest.status)) {
+    return { ok: false, reason: 'abandoned' };
+  }
+  const meta2 = latest.inningsMeta[2];
+  if (!meta2) {
+    return { ok: false, reason: 'missing' };
+  }
+  if (inn2DeliveryCount > 0) {
+    return { ok: false, reason: 'has-deliveries' };
+  }
+
+  const { 2: _removedInn2, ...remainingInningsMeta } = latest.inningsMeta;
+  return {
+    ok: true,
+    match: {
+      ...latest,
+      inningsMeta: remainingInningsMeta,
+      currentInningsNumber: 1,
+      result: undefined,
+      updatedAt: now,
+    },
+    removedOpeners: {
+      strikerId: meta2.openerStrikerId || '',
+      nonStrikerId: meta2.openerNonStrikerId || '',
+      bowlerId: meta2.openingBowlerId || '',
+    },
+  };
+}
+
+/**
+ * Clears informational `config.rulesLockedAt` when a match returns to zero recorded
+ * deliveries while still live with no declarations or 2nd innings started.
+ */
+export function maybeClearRulesLockedAt(
+  match: Match,
+  remainingDeliveryCount: number
+): Match {
+  if (
+    remainingDeliveryCount === 0 &&
+    isMatchWritable(match.status) &&
+    !match.inningsMeta[1]?.declared &&
+    !match.inningsMeta[2] &&
+    match.config.rulesLockedAt !== undefined
+  ) {
+    const { rulesLockedAt: _clearedLock, ...restConfig } = match.config;
+    return {
+      ...match,
+      config: restConfig,
+    };
+  }
+  return match;
+}
+
+/**
+ * Returns unique batting-side player IDs who have not yet batted (F4-D7).
+ */
+export function getDeduplicatedDidNotBat(
+  playerIds: string[],
+  battingOrder: string[]
+): string[] {
+  const batted = new Set(battingOrder);
+  const uniqueIds = Array.from(new Set(playerIds));
+  return uniqueIds.filter((id) => Boolean(id) && !batted.has(id));
+}
+
+// ============================================================
+// CP4 — Match Rules Validation, Dismissal Intersections & Locking
+// ============================================================
+
+export const DEFAULT_NEW_MATCH_NO_BALL_PENALTY = 0;
+export const MAX_PLAYERS_PER_SIDE = 30;
+export const MAX_OVERS_PER_INNINGS = 999;
+export const MAX_BALLS_PER_OVER = 20;
+
+export function getEffectiveAvailableDismissals(
+  config: MatchConfig,
+  isFreeHit: boolean
+): DismissalType[] {
+  return DISMISSAL_OPTIONS.filter((dt) => isDismissalAllowedOnBall(dt, config, isFreeHit));
+}
+
+export function getDefaultDismissalTypeForConfig(
+  config: MatchConfig,
+  isFreeHit: boolean
+): DismissalType | null {
+  const available = getEffectiveAvailableDismissals(config, isFreeHit);
+  if (available.length === 0) return null;
+  const preferred = getDefaultDismissalType(isFreeHit);
+  return available.includes(preferred) ? preferred : available[0];
+}
+
+export function getMatchRulesLockReason(
+  match: Pick<Match, 'status' | 'inningsMeta'>,
+  deliveryCount: number
+): string | null {
+  if (!isMatchRulesLocked(match, deliveryCount)) return null;
+  if (match.status === 'abandoned') {
+    return 'Match is abandoned and read-only.';
+  }
+  if (match.status === 'completed') {
+    return 'Match is completed. Rules cannot be changed.';
+  }
+  if (match.status === 'innings-break' || match.inningsMeta[1]?.declared) {
+    return 'Rules are locked once the 1st innings has ended or been declared.';
+  }
+  if (match.inningsMeta[2] !== undefined) {
+    return 'Rules are locked because the 2nd innings has been initialized. Return to innings break (if empty) to undo.';
+  }
+  return 'Rules are locked after the first recorded delivery. Undo all balls to unlock.';
+}
+
+export function validateMatchRulesConfig(
+  config: MatchConfig
+): { ok: true; config: MatchConfig } | { ok: false; error: string } {
+  const oversCheck = validateDeliveryRunCount(config.oversPerInnings, 'Overs per innings', {
+    min: 1,
+    max: MAX_OVERS_PER_INNINGS,
+  });
+  if (!oversCheck.ok) return oversCheck;
+
+  const bpoCheck = validateDeliveryRunCount(config.ballsPerOver, 'Balls per over', {
+    min: 1,
+    max: MAX_BALLS_PER_OVER,
+  });
+  if (!bpoCheck.ok) return bpoCheck;
+
+  const playersCheck = validateDeliveryRunCount(config.playersPerSide, 'Players per side', {
+    min: 1,
+    max: MAX_PLAYERS_PER_SIDE,
+  });
+  if (!playersCheck.ok) return playersCheck;
+
+  if (!config.lastManBatting && config.playersPerSide < 2) {
+    return {
+      ok: false,
+      error: 'Players per side must be at least 2 unless Last Man Batting is enabled.',
+    };
+  }
+
+  const wideCheck = validateDeliveryRunCount(config.widePenalty, 'Wide penalty', {
+    min: 0,
+    max: DELIVERY_RUNS_MAX,
+  });
+  if (!wideCheck.ok) return wideCheck;
+
+  const nbCheck = validateDeliveryRunCount(config.noBallPenalty, 'No-ball penalty', {
+    min: 0,
+    max: DELIVERY_RUNS_MAX,
+  });
+  if (!nbCheck.ok) return nbCheck;
+
+  if (config.maxOversPerBowler !== undefined) {
+    const capCheck = validateDeliveryRunCount(config.maxOversPerBowler, 'Max overs per bowler', {
+      min: 1,
+      max: oversCheck.value,
+    });
+    if (!capCheck.ok) return capCheck;
+  }
+
+  if (config.maxWicketsOverride !== undefined) {
+    const wkCheck = validateDeliveryRunCount(config.maxWicketsOverride, 'Max wickets override', {
+      min: 1,
+      max: playersCheck.value,
+    });
+    if (!wkCheck.ok) return wkCheck;
+  }
+
+  const effective = getEffectiveMatchConfig(config);
+  const allowedDismissals = {
+    bowled: Boolean(effective.allowedDismissals.bowled),
+    caught: Boolean(effective.allowedDismissals.caught),
+    lbw: Boolean(effective.allowedDismissals.lbw),
+    'run-out': Boolean(effective.allowedDismissals['run-out']),
+    stumped: Boolean(effective.allowedDismissals.stumped),
+    'hit-wicket': Boolean(effective.allowedDismissals['hit-wicket']),
+    'obstructing-field': Boolean(effective.allowedDismissals['obstructing-field']),
+    'timed-out': Boolean(effective.allowedDismissals['timed-out']),
+  };
+
+  for (const key of Object.keys(DEFAULT_DISMISSAL_RULES) as Array<keyof typeof DEFAULT_DISMISSAL_RULES>) {
+    if (
+      config.allowedDismissals &&
+      Object.prototype.hasOwnProperty.call(config.allowedDismissals, key) &&
+      typeof config.allowedDismissals[key] !== 'boolean'
+    ) {
+      return { ok: false, error: `Dismissal rule "${key}" must be on or off.` };
+    }
+  }
+
+  const clean: MatchConfig = {
+    mode: config.mode,
+    oversPerInnings: oversCheck.value,
+    ballsPerOver: bpoCheck.value,
+    playersPerSide: playersCheck.value,
+    lastManBatting: Boolean(config.lastManBatting),
+    widePenalty: wideCheck.value,
+    noBallPenalty: nbCheck.value,
+    reballWides: Boolean(config.reballWides),
+    reballNoBalls: Boolean(config.reballNoBalls),
+    freeHitOnNoBall: Boolean(config.freeHitOnNoBall),
+    allowByes: Boolean(effective.allowByes),
+    allowLegByes: Boolean(effective.allowLegByes),
+    allowOverthrows: Boolean(effective.allowOverthrows),
+    allowPenaltyRuns: Boolean(effective.allowPenaltyRuns),
+    allowRetiredHurt: Boolean(effective.allowRetiredHurt),
+    allowRetiredHurtReturn: Boolean(effective.allowRetiredHurt)
+      ? Boolean(effective.allowRetiredHurtReturn)
+      : false,
+    allowRetiredOut: Boolean(effective.allowRetiredOut),
+    allowDeclarations: Boolean(effective.allowDeclarations),
+    allowAbandonment: Boolean(effective.allowAbandonment),
+    allowedDismissals,
+  };
+
+  if (config.maxOversPerBowler !== undefined) {
+    clean.maxOversPerBowler = config.maxOversPerBowler;
+  }
+  if (config.maxWicketsOverride !== undefined) {
+    clean.maxWicketsOverride = config.maxWicketsOverride;
+  }
+
+  return { ok: true, config: clean };
+}
+
+export function isExtraAllowedByRules(extraType: ExtraType, config: MatchConfig): boolean {
+  const effective = getEffectiveMatchConfig(config);
+  if (extraType === 'bye') return effective.allowByes;
+  if (extraType === 'leg-bye') return effective.allowLegByes;
+  return true;
+}
+
+export function createDefaultMatchRulesConfig(mode: MatchConfig['mode']): MatchConfig {
+  return {
+    mode,
+    oversPerInnings: 10,
+    ballsPerOver: 6,
+    playersPerSide: 11,
+    lastManBatting: false,
+    widePenalty: 1,
+    noBallPenalty: DEFAULT_NEW_MATCH_NO_BALL_PENALTY,
+    reballWides: true,
+    reballNoBalls: true,
+    freeHitOnNoBall: true,
+    allowByes: true,
+    allowLegByes: true,
+    allowOverthrows: true,
+    allowPenaltyRuns: true,
+    allowRetiredHurt: true,
+    allowRetiredHurtReturn: true,
+    allowRetiredOut: true,
+    allowDeclarations: true,
+    allowAbandonment: true,
+    allowedDismissals: { ...DEFAULT_DISMISSAL_RULES },
+  };
+}
+
+
 

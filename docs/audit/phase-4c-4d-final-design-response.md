@@ -27,17 +27,17 @@ crossedBeforeThrow?: boolean;    // used ONLY when overthrowIsBoundary === true
 | `wide` | `widePenalty + extraRuns + overthrowRuns` | `0` | `widePenalty + extraRuns + overthrowRuns` | `extras.wides += widePenalty + extraRuns + overthrowRuns` | `0` |
 | `bye` | `extraRuns + overthrowRuns` | `0` | `0` | `extras.byes += extraRuns + overthrowRuns` | `0` |
 | `leg-bye` | `extraRuns + overthrowRuns` | `0` | `0` | `extras.legByes += extraRuns + overthrowRuns` | `0` |
-| `no-ball` with `batRuns > 0` | `noBallPenalty + batRuns + nbExtra + overthrowRuns` | `batRuns + overthrowRuns` | `noBallPenalty + batRuns + overthrowRuns` | `noBalls += noBallPenalty`; `byes`/`legByes += nbExtra` | Based on `batRuns` only |
-| `no-ball` with `batRuns === 0` | `noBallPenalty + nbExtra + overthrowRuns` | `0` | `noBallPenalty` | `noBalls += noBallPenalty`; `byes`/`legByes += nbExtra + overthrowRuns` | `0` |
+| `no-ball` with `batRuns > 0` (no bye/leg-bye allowed) | `noBallPenalty + batRuns + overthrowRuns` | `batRuns + overthrowRuns` | `noBallPenalty + batRuns + overthrowRuns` | `noBalls += noBallPenalty` | Based on `batRuns` only |
+| `no-ball` with `batRuns === 0` (penalty only, bye, or leg-bye) | `noBallPenalty + nbExtra + overthrowRuns` | `0` | `noBallPenalty` | `noBalls += noBallPenalty`; `byes`/`legByes += nbExtra + overthrowRuns` | `0` |
 
-*(Where `nbExtra = noBallExtraRuns ?? extraRuns` on no-balls.)*
+*(Correction applied before CP1: on a `no-ball`, batter-hit runs and byes/leg-byes are **mutually exclusive alternative scoring classifications**. A no-ball with `batRuns > 0` MUST NOT also carry `noBallExtraRuns > 0` or `extraRuns > 0`. Where `nbExtra = noBallExtraRuns ?? extraRuns` when `batRuns === 0`.)*
 
 ### 1.3 Exact Strike-Rotation Formula (MCC Law 19.8)
 Let `completedRuns` be the physical runs **completed between the wickets** (never including `widePenalty`, `noBallPenalty`, or `penaltyRuns`):
 - **Normal:** `baseCompleted = batRuns`
 - **Wide:** `baseCompleted = extraRuns`
 - **Bye / Leg-bye:** `baseCompleted = extraRuns`
-- **No-ball:** `baseCompleted = batRuns + (noBallExtraRuns ?? (batRuns === 0 ? extraRuns : 0))`
+- **No-ball:** `baseCompleted = batRuns > 0 ? batRuns : (noBallExtraRuns ?? extraRuns)` (mutually exclusive: batter-hit runs OR bye/leg-bye runs, never combined).
 
 Then:
 - **No overthrow (`!overthrowRuns`):**
@@ -66,7 +66,7 @@ Then:
    - They operate on disjoint points in the ball lifecycle — never combined into one parity check — and the UI explicitly labels `Swap` as *"Swap striker for NEXT ball"*.
 
 ### 1.5 Required Test Combinations (CP1/CP2)
-Normal (0, 1, running OT, boundary OT crossed vs not crossed), Wide (`widePenalty` 0/1 + running OT + boundary OT), No-ball (`batRuns` only, `nbExtra` only, simultaneous `batRuns + nbExtra`, + running OT, + boundary OT), Bye/Leg-bye (+ running OT, + boundary OT), Run-out (crossed/uncrossed with OT), End-of-over boundary OT, and manual `swapStrikeBefore` preceding an odd/boundary-OT delivery.
+Normal (0, 1, running OT, boundary OT crossed vs not crossed), Wide (`widePenalty` 0/1 + running OT + boundary OT), No-ball (`batRuns` only, `bye` only, `leg-bye` only, rejection of combined `batRuns + bye/leg-bye`, + running OT, + boundary OT), Bye/Leg-bye (+ running OT, + boundary OT), Run-out (crossed/uncrossed with OT), End-of-over boundary OT, and manual `swapStrikeBefore` preceding an odd/boundary-OT delivery.
 
 ---
 
@@ -102,25 +102,26 @@ penaltyAwardedTo?: 'batting' | 'fielding';  // required when penaltyRuns > 0; de
 
 ---
 
-## 3. No-Ball Simultaneous-Run & Strike-Rotation Calculations
+## 3. No-Ball Alternative-Classification & Strike-Rotation Calculations
 
 ### 3.1 Fields on `DeliveryEvent`
 ```ts
-batRuns: number;                       // Runs off the bat (0..20)
+batRuns: number;                       // Runs off the bat (0..20); MUST be 0 when bye/leg-bye recorded
 extraType?: ExtraType;                 // 'no-ball'
-extraRuns: number;                     // Legacy field: 0 for new simultaneous no-balls
-noBallExtraType?: 'bye' | 'leg-bye';   // Optional running extras type off a no-ball
-noBallExtraRuns?: number;              // Optional running extras runs (0..20)
+extraRuns: number;                     // Legacy field: 0 when using noBallExtraType/noBallExtraRuns
+noBallExtraType?: 'bye' | 'leg-bye';   // Optional extra classification off a no-ball (when batRuns === 0)
+noBallExtraRuns?: number;              // Optional bye/leg-bye runs off a no-ball (0..20; requires batRuns === 0)
 ```
-- **Mutual-exclusion / normalization rule:**
-  - When creating/editing a `no-ball` in Phase 4C+ UI: always set `extraRuns: 0` and store any running bye/leg-bye in `noBallExtraType` + `noBallExtraRuns` (when `noBallExtraRuns === 0`, omit both optional fields).
+- **Mutual-exclusion / normalization rule (CP1 correction):**
+  - On a `no-ball`, batter-hit runs (`batRuns > 0`) and bye/leg-bye runs (`noBallExtraRuns > 0` or `extraRuns > 0`) are **mutually exclusive alternative scoring classifications**. A no-ball MUST NOT combine them.
+  - When creating/editing a `no-ball` in Phase 4C+ UI: always set `extraRuns: 0`; if `batRuns > 0`, omit `noBallExtraType` and `noBallExtraRuns`; if recording byes/leg-byes off a no-ball, set `batRuns: 0` with `noBallExtraType` + `noBallExtraRuns`.
   - When reading a **legacy** `no-ball` (`noBallExtraRuns === undefined`): execute the exact existing `scoring.ts:183–191` branch (`if (batRuns > 0) bowlerRuns = noBallAdd + batRuns; else if (extraRuns > 0) { byeAdd = extraRuns; bowlerRuns = noBallAdd; }`).
-  - **Validation:** In backup v3 and UI, reject `noBallExtraType` / `noBallExtraRuns` on non-`no-ball` deliveries, and reject `noBallExtraRuns > 0` with `extraRuns > 0` simultaneously on a `no-ball` (ambiguous double-entry!).
+  - **Validation:** In engine, UI, and backup v3, reject `noBallExtraType` / `noBallExtraRuns` on non-`no-ball` deliveries, reject `batRuns > 0 && (noBallExtraRuns > 0 || extraRuns > 0)` on a `no-ball`, and reject `noBallExtraRuns > 0 && extraRuns > 0` on a `no-ball`.
 
 ### 3.2 Exact Calculation (Combined with Overthrows & Penalties)
 When `extraType === 'no-ball'`:
 1. `noBallAdd = config.noBallPenalty` (`0` default for new matches; preserved value on existing matches).
-2. `runningExtra = noBallExtraRuns !== undefined ? noBallExtraRuns : (batRuns === 0 ? extraRuns : 0)`
+2. `runningExtra = batRuns > 0 ? 0 : (noBallExtraRuns !== undefined ? noBallExtraRuns : extraRuns)`
 3. `runningExtraKind = noBallExtraType ?? 'bye'`
 4. `batOverthrow = batRuns > 0 ? overthrowRuns : 0`
 5. `extraOverthrow = batRuns === 0 ? overthrowRuns : 0`
@@ -132,10 +133,12 @@ When `extraType === 'no-ball'`:
    - `extras.noBalls += noBallAdd`
    - `totalRuns = noBallAdd + batRuns + runningExtra + overthrowRuns + (penaltyAwardedTo === 'batting' ? penaltyRuns : 0)`
 7. **Strike rotation (`baseCompleted`):**
-   - `baseCompleted = batRuns + runningExtra`
+   - `baseCompleted = batRuns > 0 ? batRuns : runningExtra`
    - Then apply Section 1.3 (`overthrowRuns` + `overthrowIsBoundary` + `crossedBeforeThrow`).
-8. **Concrete worked example:** `noBallPenalty = 0`, `batRuns = 1`, `noBallExtraType = 'bye'`, `noBallExtraRuns = 1`, `overthrowRuns = 0`:
-   - `totalRuns = 2`, `batterRuns = 1`, `bowlerRuns = 1`, `extras.noBalls = 0`, `extras.byes = 1`, `baseCompleted = 2` (even → **no swap**).
+8. **Concrete worked examples:**
+   - `noBallPenalty = 0`, `batRuns = 1`, `noBallExtraRuns = 0`: `totalRuns = 1`, `batterRuns = 1`, `bowlerRuns = 1`, `extras.noBalls = 0`, `extras.byes = 0`, `baseCompleted = 1` (odd → **swap**).
+   - `noBallPenalty = 0`, `batRuns = 0`, `noBallExtraType = 'leg-bye'`, `noBallExtraRuns = 2`: `totalRuns = 2`, `batterRuns = 0`, `bowlerRuns = 0`, `extras.noBalls = 0`, `extras.legByes = 2`, `baseCompleted = 2` (even → **no swap**).
+   - `noBallPenalty = 0`, `batRuns = 1`, `noBallExtraType = 'bye'`, `noBallExtraRuns = 1`: **REJECTED** (invalid combined classification).
 9. **Free Hit & reballing:** Unchanged Phase 1/4A invariants (`reballNoBalls`, `freeHitOnNoBall`, Free Hit persists across wides/no-balls/non-delivery match events).
 
 ---
@@ -235,8 +238,8 @@ export function isMatchRulesLocked(
   - `rulesLockedAt` (optional): finite timestamp if present.
 - **`DeliveryEvent`:**
   - `batRuns`, `extraRuns`, `noBallExtraRuns`, `overthrowRuns`, `penaltyRuns`: finite integers **`0..20`** (reject negative, fractional, NaN, `Infinity`, or `> 20` — **never silently clamp**).
-  - `noBallExtraType`: `'bye' | 'leg-bye'`, allowed only when `extraType === 'no-ball'`.
-  - Reject `noBallExtraRuns > 0 && extraRuns > 0` on a `no-ball` (ambiguous dual field).
+  - `noBallExtraType`: `'bye' | 'leg-bye'`, allowed only when `extraType === 'no-ball'` and `batRuns === 0`.
+  - Reject `batRuns > 0 && (noBallExtraRuns > 0 || extraRuns > 0)` on a `no-ball` (mutually exclusive scoring classifications), and reject `noBallExtraRuns > 0 && extraRuns > 0` on a `no-ball` (ambiguous dual field).
   - Reject `overthrowIsBoundary === true` when `!overthrowRuns`; reject `crossedBeforeThrow` when `!overthrowIsBoundary`.
   - `penaltyAwardedTo`: `'batting' | 'fielding'`; required when `penaltyRuns > 0`, rejected when `!penaltyRuns`.
   - `manualBowler`, `swapStrikeBefore`: strict `boolean` if present.

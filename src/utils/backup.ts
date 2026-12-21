@@ -3,6 +3,7 @@ import type {
   BattingStyle,
   BowlingStyle,
   DeliveryEvent,
+  DismissalRuleSet,
   DismissalType,
   ExtraType,
   InningsStateMeta,
@@ -12,17 +13,48 @@ import type {
   MatchResult,
   MatchSide,
   MatchStatus,
+  NoBallExtraType,
+  PenaltyRecipient,
   Player,
   PlayerRole,
   Team,
   TossDecision,
   WicketInfo,
 } from '../types/cricket';
+import {
+  DELIVERY_RUNS_MAX,
+  validateDeliveryExtras,
+} from '../engine/scoring';
 
 export const BACKUP_APP_ID = 'crease-cricket-scorecard';
-export const SUPPORTED_BACKUP_SCHEMA_VERSIONS = [1, 2] as const;
-export const LATEST_BACKUP_SCHEMA_VERSION = 2;
+export const SUPPORTED_BACKUP_SCHEMA_VERSIONS = [1, 2, 3] as const;
+export const LATEST_BACKUP_SCHEMA_VERSION = 3;
 export const MAX_BACKUP_FILE_BYTES = 20 * 1024 * 1024; // 20 MB
+
+const DISMISSAL_RULE_KEYS = new Set<keyof DismissalRuleSet>([
+  'bowled',
+  'caught',
+  'lbw',
+  'run-out',
+  'stumped',
+  'hit-wicket',
+  'obstructing-field',
+  'timed-out',
+]);
+const OPTIONAL_MATCH_RULE_BOOLEANS = [
+  'allowByes',
+  'allowLegByes',
+  'allowOverthrows',
+  'allowPenaltyRuns',
+  'allowRetiredHurt',
+  'allowRetiredHurtReturn',
+  'allowRetiredOut',
+  'allowDeclarations',
+  'allowAbandonment',
+] as const;
+const NO_BALL_EXTRA_TYPES = new Set<NoBallExtraType>(['bye', 'leg-bye']);
+const PENALTY_RECIPIENTS = new Set<PenaltyRecipient>(['batting', 'fielding']);
+const INCOMING_BATTER_ENDS = new Set<'striker' | 'non-striker'>(['striker', 'non-striker']);
 
 export type ConflictPolicy = 'skip' | 'newest' | 'overwrite';
 export type RestoreMode = 'merge' | 'replace';
@@ -352,8 +384,8 @@ function validateMatchConfig(raw: unknown, matchId: string): { ok: true; value: 
   }
 
   const playersPerSide = readOwn(raw, 'playersPerSide');
-  if (!isFiniteIntInRange(playersPerSide, 2, 30)) {
-    return { ok: false, error: `Match "${matchId}" has an invalid config.playersPerSide.` };
+  if (!isFiniteIntInRange(playersPerSide, 1, 30)) {
+    return { ok: false, error: `Match "${matchId}" has an invalid config.playersPerSide (must be 1..30).` };
   }
 
   const lastManBatting = readOwn(raw, 'lastManBatting');
@@ -362,12 +394,12 @@ function validateMatchConfig(raw: unknown, matchId: string): { ok: true; value: 
   }
 
   const widePenalty = readOwn(raw, 'widePenalty');
-  if (!isFiniteIntInRange(widePenalty, 0, 20)) {
+  if (!isFiniteIntInRange(widePenalty, 0, DELIVERY_RUNS_MAX)) {
     return { ok: false, error: `Match "${matchId}" has an invalid config.widePenalty.` };
   }
 
   const noBallPenalty = readOwn(raw, 'noBallPenalty');
-  if (!isFiniteIntInRange(noBallPenalty, 0, 20)) {
+  if (!isFiniteIntInRange(noBallPenalty, 0, DELIVERY_RUNS_MAX)) {
     return { ok: false, error: `Match "${matchId}" has an invalid config.noBallPenalty.` };
   }
 
@@ -395,6 +427,27 @@ function validateMatchConfig(raw: unknown, matchId: string): { ok: true; value: 
     maxOversPerBowler = rawMaxOvers;
   }
 
+  const rawMaxWicketsOverride = readOwn(raw, 'maxWicketsOverride');
+  let maxWicketsOverride: number | undefined;
+  if (rawMaxWicketsOverride !== undefined && rawMaxWicketsOverride !== null) {
+    if (!isFiniteIntInRange(rawMaxWicketsOverride, 1, playersPerSide)) {
+      return {
+        ok: false,
+        error: `Match "${matchId}" has an invalid config.maxWicketsOverride (must be 1..${playersPerSide}).`,
+      };
+    }
+    maxWicketsOverride = rawMaxWicketsOverride;
+  }
+
+  const rawRulesLockedAt = readOwn(raw, 'rulesLockedAt');
+  let rulesLockedAt: number | undefined;
+  if (rawRulesLockedAt !== undefined && rawRulesLockedAt !== null) {
+    if (!isFiniteTimestamp(rawRulesLockedAt)) {
+      return { ok: false, error: `Match "${matchId}" has an invalid config.rulesLockedAt timestamp.` };
+    }
+    rulesLockedAt = rawRulesLockedAt;
+  }
+
   const clean: MatchConfig = {
     mode: mode as MatchMode,
     oversPerInnings,
@@ -408,6 +461,46 @@ function validateMatchConfig(raw: unknown, matchId: string): { ok: true; value: 
     freeHitOnNoBall,
   };
   if (maxOversPerBowler !== undefined) clean.maxOversPerBowler = maxOversPerBowler;
+  if (maxWicketsOverride !== undefined) clean.maxWicketsOverride = maxWicketsOverride;
+  if (rulesLockedAt !== undefined) clean.rulesLockedAt = rulesLockedAt;
+
+  for (const key of OPTIONAL_MATCH_RULE_BOOLEANS) {
+    const res = readOptionalBoolean(raw, key);
+    if (!res.ok) {
+      return { ok: false, error: `Match "${matchId}" has an invalid config.${key} value.` };
+    }
+    if (res.value !== undefined) {
+      clean[key] = res.value;
+    }
+  }
+
+  const rawAllowedDismissals = readOwn(raw, 'allowedDismissals');
+  if (rawAllowedDismissals !== undefined && rawAllowedDismissals !== null) {
+    if (!isPlainObject(rawAllowedDismissals)) {
+      return { ok: false, error: `Match "${matchId}" has an invalid config.allowedDismissals object.` };
+    }
+    const cleanDismissals: Partial<DismissalRuleSet> = {};
+    for (const key of Object.keys(rawAllowedDismissals)) {
+      if (!DISMISSAL_RULE_KEYS.has(key as keyof DismissalRuleSet)) {
+        return {
+          ok: false,
+          error: `Match "${matchId}" has an unsupported dismissal rule key "${key}" in config.allowedDismissals.`,
+        };
+      }
+      const val = readOwn(rawAllowedDismissals, key);
+      if (typeof val !== 'boolean') {
+        return {
+          ok: false,
+          error: `Match "${matchId}" has a non-boolean value for config.allowedDismissals.${key}.`,
+        };
+      }
+      cleanDismissals[key as keyof DismissalRuleSet] = val;
+    }
+    if (Object.keys(cleanDismissals).length > 0) {
+      clean.allowedDismissals = cleanDismissals;
+    }
+  }
+
   return { ok: true, value: clean };
 }
 
@@ -722,13 +815,13 @@ function validateDelivery(raw: unknown, index: number): { ok: true; value: Deliv
   }
 
   const batRuns = readOwn(raw, 'batRuns');
-  if (!isFiniteIntInRange(batRuns, 0, 20)) {
-    return { ok: false, error: `Delivery "${id}" has invalid batRuns.` };
+  if (!isFiniteIntInRange(batRuns, 0, DELIVERY_RUNS_MAX)) {
+    return { ok: false, error: `Delivery "${id}" has invalid batRuns (must be 0..${DELIVERY_RUNS_MAX}).` };
   }
 
   const extraRuns = readOwn(raw, 'extraRuns');
-  if (!isFiniteIntInRange(extraRuns, 0, 20)) {
-    return { ok: false, error: `Delivery "${id}" has invalid extraRuns.` };
+  if (!isFiniteIntInRange(extraRuns, 0, DELIVERY_RUNS_MAX)) {
+    return { ok: false, error: `Delivery "${id}" has invalid extraRuns (must be 0..${DELIVERY_RUNS_MAX}).` };
   }
 
   const rawExtraType = readOwn(raw, 'extraType');
@@ -745,9 +838,85 @@ function validateDelivery(raw: unknown, index: number): { ok: true; value: Deliv
 
   const noteRes = readOptionalString(raw, 'note');
   const swapRes = readOptionalBoolean(raw, 'swapStrikeBefore');
+  // Accept legacy boolean `isFreeHit` in incoming v1/v2 backups, but DO NOT persist/emit it.
   const freeHitRes = readOptionalBoolean(raw, 'isFreeHit');
-  if (!noteRes.ok || !swapRes.ok || !freeHitRes.ok) {
+  const manualBowlerRes = readOptionalBoolean(raw, 'manualBowler');
+  const manualIncomingBatterRes = readOptionalString(raw, 'manualIncomingBatterId');
+  const overthrowIsBoundaryRes = readOptionalBoolean(raw, 'overthrowIsBoundary');
+  const crossedBeforeThrowRes = readOptionalBoolean(raw, 'crossedBeforeThrow');
+  if (
+    !noteRes.ok ||
+    !swapRes.ok ||
+    !freeHitRes.ok ||
+    !manualBowlerRes.ok ||
+    !manualIncomingBatterRes.ok ||
+    !overthrowIsBoundaryRes.ok ||
+    !crossedBeforeThrowRes.ok
+  ) {
     return { ok: false, error: `Delivery "${id}" has invalid optional delivery fields.` };
+  }
+
+  const rawManualIncomingEnd = readOwn(raw, 'manualIncomingBatterEnd');
+  let manualIncomingBatterEnd: 'striker' | 'non-striker' | undefined;
+  if (rawManualIncomingEnd !== undefined && rawManualIncomingEnd !== null) {
+    if (
+      typeof rawManualIncomingEnd !== 'string' ||
+      !INCOMING_BATTER_ENDS.has(rawManualIncomingEnd as 'striker' | 'non-striker')
+    ) {
+      return { ok: false, error: `Delivery "${id}" has an invalid manualIncomingBatterEnd.` };
+    }
+    manualIncomingBatterEnd = rawManualIncomingEnd as 'striker' | 'non-striker';
+  }
+
+  const rawNoBallExtraType = readOwn(raw, 'noBallExtraType');
+  let noBallExtraType: NoBallExtraType | undefined;
+  if (rawNoBallExtraType !== undefined && rawNoBallExtraType !== null) {
+    if (
+      typeof rawNoBallExtraType !== 'string' ||
+      !NO_BALL_EXTRA_TYPES.has(rawNoBallExtraType as NoBallExtraType)
+    ) {
+      return { ok: false, error: `Delivery "${id}" has an unsupported noBallExtraType.` };
+    }
+    noBallExtraType = rawNoBallExtraType as NoBallExtraType;
+  }
+
+  const rawNoBallExtraRuns = readOwn(raw, 'noBallExtraRuns');
+  let noBallExtraRuns: number | undefined;
+  if (rawNoBallExtraRuns !== undefined && rawNoBallExtraRuns !== null) {
+    if (!isFiniteIntInRange(rawNoBallExtraRuns, 0, DELIVERY_RUNS_MAX)) {
+      return { ok: false, error: `Delivery "${id}" has invalid noBallExtraRuns.` };
+    }
+    noBallExtraRuns = rawNoBallExtraRuns;
+  }
+
+  const rawOverthrowRuns = readOwn(raw, 'overthrowRuns');
+  let overthrowRuns: number | undefined;
+  if (rawOverthrowRuns !== undefined && rawOverthrowRuns !== null) {
+    if (!isFiniteIntInRange(rawOverthrowRuns, 0, DELIVERY_RUNS_MAX)) {
+      return { ok: false, error: `Delivery "${id}" has invalid overthrowRuns.` };
+    }
+    overthrowRuns = rawOverthrowRuns;
+  }
+
+  const rawPenaltyRuns = readOwn(raw, 'penaltyRuns');
+  let penaltyRuns: number | undefined;
+  if (rawPenaltyRuns !== undefined && rawPenaltyRuns !== null) {
+    if (!isFiniteIntInRange(rawPenaltyRuns, 0, DELIVERY_RUNS_MAX)) {
+      return { ok: false, error: `Delivery "${id}" has invalid penaltyRuns.` };
+    }
+    penaltyRuns = rawPenaltyRuns;
+  }
+
+  const rawPenaltyAwardedTo = readOwn(raw, 'penaltyAwardedTo');
+  let penaltyAwardedTo: PenaltyRecipient | undefined;
+  if (rawPenaltyAwardedTo !== undefined && rawPenaltyAwardedTo !== null) {
+    if (
+      typeof rawPenaltyAwardedTo !== 'string' ||
+      !PENALTY_RECIPIENTS.has(rawPenaltyAwardedTo as PenaltyRecipient)
+    ) {
+      return { ok: false, error: `Delivery "${id}" has an unsupported penaltyAwardedTo.` };
+    }
+    penaltyAwardedTo = rawPenaltyAwardedTo as PenaltyRecipient;
   }
 
   const clean: DeliveryEvent = {
@@ -766,7 +935,30 @@ function validateDelivery(raw: unknown, index: number): { ok: true; value: Deliv
   if (wicketRes.value !== undefined) clean.wicket = wicketRes.value;
   if (noteRes.value !== undefined) clean.note = noteRes.value;
   if (swapRes.value !== undefined) clean.swapStrikeBefore = swapRes.value;
-  if (freeHitRes.value !== undefined) clean.isFreeHit = freeHitRes.value;
+  if (manualBowlerRes.value !== undefined) clean.manualBowler = manualBowlerRes.value;
+  if (manualIncomingBatterRes.value !== undefined) {
+    clean.manualIncomingBatterId = manualIncomingBatterRes.value;
+  }
+  if (manualIncomingBatterEnd !== undefined) {
+    clean.manualIncomingBatterEnd = manualIncomingBatterEnd;
+  }
+  if (noBallExtraType !== undefined) clean.noBallExtraType = noBallExtraType;
+  if (noBallExtraRuns !== undefined) clean.noBallExtraRuns = noBallExtraRuns;
+  if (overthrowRuns !== undefined) clean.overthrowRuns = overthrowRuns;
+  if (overthrowIsBoundaryRes.value !== undefined) {
+    clean.overthrowIsBoundary = overthrowIsBoundaryRes.value;
+  }
+  if (crossedBeforeThrowRes.value !== undefined) {
+    clean.crossedBeforeThrow = crossedBeforeThrowRes.value;
+  }
+  if (penaltyRuns !== undefined) clean.penaltyRuns = penaltyRuns;
+  if (penaltyAwardedTo !== undefined) clean.penaltyAwardedTo = penaltyAwardedTo;
+
+  const extrasCheck = validateDeliveryExtras(clean);
+  if (!extrasCheck.valid) {
+    return { ok: false, error: `Delivery "${id}": ${extrasCheck.error}` };
+  }
+
   return { ok: true, value: clean };
 }
 
@@ -876,7 +1068,8 @@ export function validateAndNormalizeBackup(
   return {
     valid: true,
     sourceSchemaVersion: rawSchemaVersion,
-    migratedFrom: isV1 ? 1 : undefined,
+    migratedFrom:
+      rawSchemaVersion < LATEST_BACKUP_SCHEMA_VERSION ? rawSchemaVersion : undefined,
     payload: {
       schemaVersion: LATEST_BACKUP_SCHEMA_VERSION,
       app: BACKUP_APP_ID,

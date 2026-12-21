@@ -37,6 +37,18 @@ export type MatchMode = 'team' | 'casual';
 export type MatchStatus = 'live' | 'innings-break' | 'completed' | 'abandoned';
 export type TossDecision = 'bat' | 'bowl';
 
+export interface DismissalRuleSet {
+  bowled: boolean;
+  /** Applies to both 'caught' and 'caught-and-bowled'. */
+  caught: boolean;
+  lbw: boolean;
+  'run-out': boolean;
+  stumped: boolean;
+  'hit-wicket': boolean;
+  'obstructing-field': boolean;
+  'timed-out': boolean;
+}
+
 export interface MatchConfig {
   mode: MatchMode;
   oversPerInnings: number;
@@ -44,11 +56,24 @@ export interface MatchConfig {
   playersPerSide: number;
   lastManBatting: boolean; // casual cricket rule: 1 batter can finish innings alone
   widePenalty: number; // standard = 1
-  noBallPenalty: number; // standard = 1
+  noBallPenalty: number; // default for new matches = 0 (existing matches retain stored value)
   reballWides: boolean; // standard = true
   reballNoBalls: boolean; // standard = true
   freeHitOnNoBall: boolean; // standard = true
   maxOversPerBowler?: number; // optional limit
+  // Optional Phase 4C/4D Match Rules fields (resolved via getEffectiveMatchConfig)
+  allowByes?: boolean; // default = true
+  allowLegByes?: boolean; // default = true
+  allowOverthrows?: boolean; // default = true
+  allowPenaltyRuns?: boolean; // default = true
+  allowRetiredHurt?: boolean; // default = true
+  allowRetiredHurtReturn?: boolean; // default = true
+  allowRetiredOut?: boolean; // default = true
+  allowDeclarations?: boolean; // default = true
+  allowAbandonment?: boolean; // default = true
+  maxWicketsOverride?: number; // optional 1..playersPerSide override
+  allowedDismissals?: Partial<DismissalRuleSet>; // missing keys default true
+  rulesLockedAt?: number; // informational timestamp; effective lock = isMatchRulesLocked()
 }
 
 export interface MatchSide {
@@ -60,6 +85,8 @@ export interface MatchSide {
 }
 
 export type ExtraType = 'wide' | 'no-ball' | 'bye' | 'leg-bye';
+export type NoBallExtraType = 'bye' | 'leg-bye';
+export type PenaltyRecipient = 'batting' | 'fielding';
 
 export type DismissalType =
   | 'bowled'
@@ -95,7 +122,11 @@ export interface DeliveryEvent {
   strikerId: string;
   nonStrikerId: string;
   bowlerId: string;
-  /** Runs scored directly off the bat (0-6). For wide/bye/leg-bye this must be 0. */
+  /**
+   * Runs scored directly off the bat (0..20).
+   * For wide/bye/leg-bye this must be 0.
+   * For no-ball, batRuns > 0 and bye/leg-bye extras are mutually exclusive classifications.
+   */
   batRuns: number;
   /** Additional runs taken via running or overthrows as extras (e.g., wide + 1 run = extraType 'wide', extraRuns 1). For bye/leg-bye, put total bye/leg-bye runs here. */
   extraType?: ExtraType;
@@ -104,10 +135,30 @@ export interface DeliveryEvent {
   wicket?: WicketInfo;
   /** Optional explicit flag for manual strike swap event (zero-ball state adjustment) or note. */
   note?: string;
-  /** Optional override for retired-hurt return or manual next batter assignment. */
+  /** Optional explicit marker indicating the scorer pressed Swap before this delivery. */
   swapStrikeBefore?: boolean;
-  /** Free-hit delivery indicator (computed automatically, stored optionally for display). */
+  /** Derived free-hit delivery indicator (computed on replay; never persisted). */
   isFreeHit?: boolean;
+  /** Optional explicit marker indicating the scorer manually selected the bowler for this delivery. */
+  manualBowler?: boolean;
+  /** Optional incoming batter chosen via Batter sheet after a vacancy. */
+  manualIncomingBatterId?: string;
+  /** End occupied by manualIncomingBatterId. */
+  manualIncomingBatterEnd?: 'striker' | 'non-striker';
+  /** Optional extra classification on a no-ball (requires batRuns === 0). */
+  noBallExtraType?: NoBallExtraType;
+  /** Optional bye/leg-bye runs on a no-ball (0..20; mutually exclusive with batRuns > 0 and extraRuns > 0). */
+  noBallExtraRuns?: number;
+  /** Optional overthrow runs attached to this delivery (0..20; never a separate delivery). */
+  overthrowRuns?: number;
+  /** True when the overthrow reached/crossed the boundary (e.g. 4-run boundary allowance). */
+  overthrowIsBoundary?: boolean;
+  /** For boundary overthrows only: whether batters had already crossed at the instant of the throw. */
+  crossedBeforeThrow?: boolean;
+  /** Optional delivery-attached penalty runs (0..20; MCC Laws 41/42). */
+  penaltyRuns?: number;
+  /** Recipient of penaltyRuns: required when penaltyRuns > 0. */
+  penaltyAwardedTo?: PenaltyRecipient;
 }
 
 export interface InningsStateMeta {
@@ -216,6 +267,14 @@ export interface Partnership {
   runs: number;
   balls: number;
   wicketNumber: number; // 0 = ongoing/unbroken first, etc.
+  /** Computed-only end reason (never persisted in IndexedDB). */
+  endedReason?: 'wicket' | 'retired-hurt' | 'retired-out' | 'timed-out' | 'innings-end';
+  /** Player who retired hurt when endedReason === 'retired-hurt'. */
+  retiredHurtPlayerId?: string;
+  /** True when a retired-hurt batter returned during this stand. */
+  resumed?: boolean;
+  /** True when the partnership did not end with a counted dismissal. */
+  isUnbroken?: boolean;
 }
 
 export interface OverSummary {

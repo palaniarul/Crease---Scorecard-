@@ -1,6 +1,11 @@
 import Dexie, { type Table } from 'dexie';
 import type { BackupPayload, DeliveryEvent, Match, Player, Team } from '../types/cricket';
-import { computeInnings, computeMatchResult, getMatchSidesForInnings } from '../engine/scoring';
+import {
+  computeInnings,
+  computeMatchResult,
+  getExternalFieldingPenaltyRuns,
+  getMatchSidesForInnings,
+} from '../engine/scoring';
 import {
   buildRestorePlan,
   LATEST_BACKUP_SCHEMA_VERSION,
@@ -168,7 +173,16 @@ export async function refreshMatchSummary(
     .toArray();
 
   const { battingSide: b1 } = getMatchSidesForInnings(match, 1);
-  const inn1 = computeInnings(match.inningsMeta[1], allDeliveries, b1, match.config);
+  const inn1ExternalPenalties = getExternalFieldingPenaltyRuns(allDeliveries, 1);
+  const inn1 = computeInnings(
+    match.inningsMeta[1],
+    allDeliveries,
+    b1,
+    match.config,
+    {},
+    undefined,
+    inn1ExternalPenalties
+  );
 
   const summary: Match['summary'] = {
     innings1: {
@@ -183,13 +197,15 @@ export async function refreshMatchSummary(
   let inn2;
   if (match.inningsMeta[2]) {
     const { battingSide: b2 } = getMatchSidesForInnings(match, 2);
+    const inn2ExternalPenalties = getExternalFieldingPenaltyRuns(allDeliveries, 2);
     inn2 = computeInnings(
       match.inningsMeta[2],
       allDeliveries,
       b2,
       match.config,
       {},
-      inn1.totalRuns + 1
+      inn1.totalRuns + 1,
+      inn2ExternalPenalties
     );
     summary.innings2 = {
       runs: inn2.totalRuns,
@@ -247,12 +263,15 @@ export async function refreshMatchSummary(
 }
 
 export async function exportBackupPayload(): Promise<BackupPayload> {
-  const [players, teams, matches, deliveries] = await Promise.all([
+  const [players, teams, matches, rawDeliveries] = await Promise.all([
     db.players.toArray(),
     db.teams.toArray(),
     db.matches.toArray(),
     db.deliveries.toArray(),
   ]);
+
+  // Never export derived/computed `isFreeHit` flags
+  const deliveries: DeliveryEvent[] = rawDeliveries.map(({ isFreeHit: _ignored, ...rest }) => rest);
 
   return {
     schemaVersion: CURRENT_BACKUP_SCHEMA_VERSION,

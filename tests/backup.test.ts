@@ -122,16 +122,28 @@ function makeValidBackup(overrides: Partial<BackupPayload> = {}): BackupPayload 
   };
 }
 
-describe('B2.1 — Backup schema validation and v1→v2 migration', () => {
-  it('accepts valid v2 backups without migration flag', () => {
+describe('B2.1 — Backup schema validation and v1/v2→v3 migration', () => {
+  it('accepts valid v3 backups without migration flag', () => {
     const res = validateAndNormalizeBackup(makeValidBackup(), NOW);
     assert.equal(res.valid, true);
-    assert.equal(res.sourceSchemaVersion, 2);
+    assert.equal(res.sourceSchemaVersion, 3);
     assert.equal(res.migratedFrom, undefined);
-    assert.equal(res.payload?.schemaVersion, 2);
+    assert.equal(res.payload?.schemaVersion, 3);
   });
 
-  it('migrates v1 backups to v2 and backfills missing updatedAt from createdAt or now', () => {
+  it('migrates v2 backups to v3 preserving timestamps and legacy noBallPenalty without injecting defaults', () => {
+    const v2Raw = { ...makeValidBackup(), schemaVersion: 2 };
+    const res = validateAndNormalizeBackup(v2Raw, NOW);
+    assert.equal(res.valid, true);
+    assert.equal(res.sourceSchemaVersion, 2);
+    assert.equal(res.migratedFrom, 2);
+    assert.equal(res.payload?.schemaVersion, 3);
+    assert.equal(res.payload?.matches[0].config.noBallPenalty, 1);
+    assert.equal(res.payload?.matches[0].config.allowByes, undefined);
+    assert.equal(res.payload?.deliveries[0].overthrowRuns, undefined);
+  });
+
+  it('migrates v1 backups to v3 and backfills missing updatedAt from createdAt or now', () => {
     const v1Player = { ...makePlayer('p1', 0, 5000) } as Record<string, unknown>;
     delete v1Player.updatedAt;
     const v1Team = { ...makeTeam('t1', ['p1'], 0, 0) } as Record<string, unknown>;
@@ -153,14 +165,16 @@ describe('B2.1 — Backup schema validation and v1→v2 migration', () => {
     assert.equal(res.valid, true);
     assert.equal(res.sourceSchemaVersion, 1);
     assert.equal(res.migratedFrom, 1);
-    assert.equal(res.payload?.schemaVersion, 2);
+    assert.equal(res.payload?.schemaVersion, 3);
     assert.equal(res.payload?.players[0].updatedAt, 5000);
     assert.equal(res.payload?.teams[0].updatedAt, NOW);
     assert.equal(res.payload?.matches[0].updatedAt, 7000);
+    assert.equal(res.payload?.matches[0].config.noBallPenalty, 1);
+    assert.equal(res.payload?.matches[0].config.allowOverthrows, undefined);
   });
 
   it('rejects missing, non-integer, zero, negative, and future schema versions', () => {
-    for (const badVersion of [undefined, null, '2', 1.5, Number.NaN, Number.POSITIVE_INFINITY, 0, -1, 3, 99]) {
+    for (const badVersion of [undefined, null, '3', 2.5, Number.NaN, Number.POSITIVE_INFINITY, 0, -1, 4, 99]) {
       const raw = { ...makeValidBackup(), schemaVersion: badVersion };
       const res = validateAndNormalizeBackup(raw, NOW);
       assert.equal(res.valid, false, `Expected schemaVersion=${String(badVersion)} to fail`);
@@ -189,16 +203,101 @@ describe('B2.2 — Strict payload validation', () => {
       { ...base.matches[0].config, oversPerInnings: Number.NaN },
       { ...base.matches[0].config, ballsPerOver: 0 },
       { ...base.matches[0].config, ballsPerOver: 25 },
-      { ...base.matches[0].config, playersPerSide: 1 },
+      { ...base.matches[0].config, playersPerSide: 0 },
+      { ...base.matches[0].config, playersPerSide: 31 },
       { ...base.matches[0].config, widePenalty: -1 },
+      { ...base.matches[0].config, widePenalty: 21 },
       { ...base.matches[0].config, noBallPenalty: Number.POSITIVE_INFINITY },
       { ...base.matches[0].config, maxOversPerBowler: 6 }, // > oversPerInnings (5)
+      { ...base.matches[0].config, maxWicketsOverride: 0 },
+      { ...base.matches[0].config, maxWicketsOverride: 7 }, // > playersPerSide (6)
+      { ...base.matches[0].config, allowedDismissals: { bogus: true } as unknown as Match['config']['allowedDismissals'] },
+      { ...base.matches[0].config, allowByes: 'yes' as unknown as boolean },
     ];
 
     for (const config of badConfigs) {
       const candidate = makeValidBackup({ matches: [makeMatch('m1', 2000, 1000, { config })] });
       assert.equal(validateAndNormalizeBackup(candidate, NOW).valid, false);
     }
+
+    // Aligned playersPerSide = 1 (casual lastManBatting) is now accepted in backup v3
+    const soloConfig = { ...base.matches[0].config, playersPerSide: 1, lastManBatting: true };
+    const soloRes = validateAndNormalizeBackup(
+      makeValidBackup({ matches: [makeMatch('m1', 2000, 1000, { config: soloConfig })] }),
+      NOW
+    );
+    assert.equal(soloRes.valid, true);
+    assert.equal(soloRes.payload?.matches[0].config.playersPerSide, 1);
+  });
+
+  it('validates v3 optional delivery fields, rejects combined no-ball runs, and strips isFreeHit', () => {
+    const validV3Delivery: DeliveryEvent = {
+      ...makeDelivery('d1', 'm1', 1, 0),
+      extraType: 'no-ball',
+      extraRuns: 0,
+      noBallExtraType: 'leg-bye',
+      noBallExtraRuns: 2,
+      overthrowRuns: 4,
+      overthrowIsBoundary: true,
+      crossedBeforeThrow: false,
+      penaltyRuns: 5,
+      penaltyAwardedTo: 'fielding',
+      manualBowler: true,
+      manualIncomingBatterId: 'p2',
+      manualIncomingBatterEnd: 'striker',
+      swapStrikeBefore: true,
+      isFreeHit: true, // incoming legacy/derived flag MUST be stripped from output
+    };
+    const okRes = validateAndNormalizeBackup(
+      makeValidBackup({ deliveries: [validV3Delivery] }),
+      NOW
+    );
+    assert.equal(okRes.valid, true);
+    const out = okRes.payload!.deliveries[0];
+    assert.equal(out.noBallExtraType, 'leg-bye');
+    assert.equal(out.noBallExtraRuns, 2);
+    assert.equal(out.overthrowRuns, 4);
+    assert.equal(out.overthrowIsBoundary, true);
+    assert.equal(out.crossedBeforeThrow, false);
+    assert.equal(out.penaltyRuns, 5);
+    assert.equal(out.penaltyAwardedTo, 'fielding');
+    assert.equal(out.manualBowler, true);
+    assert.equal(out.swapStrikeBefore, true);
+    assert.equal('isFreeHit' in (out as unknown as Record<string, unknown>), false);
+
+    // Reject no-ball combining batter-hit runs with bye/leg-bye
+    const combinedNb = {
+      ...makeDelivery('d_bad_nb', 'm1', 1, 2),
+      extraType: 'no-ball' as const,
+      extraRuns: 0,
+      noBallExtraType: 'bye' as const,
+      noBallExtraRuns: 1,
+    };
+    assert.equal(
+      validateAndNormalizeBackup(makeValidBackup({ deliveries: [combinedNb] }), NOW).valid,
+      false
+    );
+
+    // Reject penaltyRuns > 0 without penaltyAwardedTo
+    const missingRecipient = {
+      ...makeDelivery('d_bad_pen', 'm1', 1, 0),
+      penaltyRuns: 5,
+    };
+    assert.equal(
+      validateAndNormalizeBackup(makeValidBackup({ deliveries: [missingRecipient] }), NOW).valid,
+      false
+    );
+
+    // Reject overthrowIsBoundary when overthrowRuns is 0
+    const badBoundary = {
+      ...makeDelivery('d_bad_ot', 'm1', 1, 1),
+      overthrowRuns: 0,
+      overthrowIsBoundary: true,
+    };
+    assert.equal(
+      validateAndNormalizeBackup(makeValidBackup({ deliveries: [badBoundary] }), NOW).valid,
+      false
+    );
   });
 
   it('rejects invalid playerIds arrays', () => {

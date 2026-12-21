@@ -1,9 +1,16 @@
 import React, { useMemo, useState } from 'react';
-import { ArrowLeft, Check, Plus, Settings2 } from 'lucide-react';
+import { ArrowLeft, Check, Plus } from 'lucide-react';
 import type { Match, MatchConfig, MatchMode, MatchSide, Player, Team, TossDecision } from '../types/cricket';
 import { db, getDatabaseErrorMessage, refreshMatchSummary } from '../db/database';
 import { generateId } from '../engine/scoring';
-import { clampInt } from '../utils/recovery';
+import {
+  createDefaultMatchRulesConfig,
+  MAX_BALLS_PER_OVER,
+  MAX_OVERS_PER_INNINGS,
+  validateDeliveryRunCount,
+  validateMatchRulesConfig,
+} from '../utils/scoringUi';
+import { MatchRulesEditor } from './MatchRulesEditor';
 
 interface MatchSetupViewProps {
   teams: Team[];
@@ -24,7 +31,7 @@ export const MatchSetupView: React.FC<MatchSetupViewProps> = ({
   onCancel,
   onMatchCreated,
 }) => {
-  const [step, setStep] = useState<'setup' | 'openers'>('setup');
+  const [step, setStep] = useState<'setup' | 'rules' | 'openers'>('setup');
   const [mode, setMode] = useState<MatchMode>(teams.length >= 2 ? 'team' : 'casual');
   const [title, setTitle] = useState('');
   const [venue, setVenue] = useState('');
@@ -42,18 +49,10 @@ export const MatchSetupView: React.FC<MatchSetupViewProps> = ({
   const [quickAName, setQuickAName] = useState('');
   const [quickBName, setQuickBName] = useState('');
 
-  // Custom match configuration
-  const [oversPerInnings, setOversPerInnings] = useState(10);
-  const [ballsPerOver, setBallsPerOver] = useState(6);
-  const [playersPerSide, setPlayersPerSide] = useState(11);
-  const [lastManBatting, setLastManBatting] = useState(false);
-  const [widePenalty, setWidePenalty] = useState(1);
-  const [noBallPenalty, setNoBallPenalty] = useState(1);
-  const [reballWides, setReballWides] = useState(true);
-  const [reballNoBalls, setReballNoBalls] = useState(true);
-  const [freeHitOnNoBall, setFreeHitOnNoBall] = useState(true);
-  const [maxOversPerBowler, setMaxOversPerBowler] = useState<string>('');
-  const [showAdvancedRules, setShowAdvancedRules] = useState(false);
+  // Match Rules configuration (shared with Live Scoring Rules modal; noBallPenalty defaults to 0)
+  const [rulesConfig, setRulesConfig] = useState<MatchConfig>(() =>
+    createDefaultMatchRulesConfig(teams.length >= 2 ? 'team' : 'casual')
+  );
 
   // Toss
   const [tossWinner, setTossWinner] = useState<'A' | 'B'>('A');
@@ -162,7 +161,12 @@ export const MatchSetupView: React.FC<MatchSetupViewProps> = ({
     }
   };
 
-  const handleProceedToOpeners = () => {
+  const maxPlayersOnPitch = Math.max(
+    resolvedSides.sideA?.playerIds.length || 0,
+    resolvedSides.sideB?.playerIds.length || 0
+  );
+
+  const handleProceedToRules = () => {
     setError('');
     const { sideA, sideB } = resolvedSides;
     if (!sideA || !sideB) {
@@ -173,34 +177,72 @@ export const MatchSetupView: React.FC<MatchSetupViewProps> = ({
       setError('Choose two different teams.');
       return;
     }
-    const minPlayers = lastManBatting ? 1 : 2;
+    const minPlayers = rulesConfig.lastManBatting ? 1 : 2;
     if (sideA.playerIds.length < minPlayers || sideB.playerIds.length < 1) {
       setError(
-        lastManBatting
+        rulesConfig.lastManBatting
+          ? 'Add at least 1 player to each side.'
+          : 'Add at least 2 players to each side (or enable Last Man Batting in Match Rules).'
+      );
+      return;
+    }
+
+    const oversCheck = validateDeliveryRunCount(rulesConfig.oversPerInnings, 'Overs per innings', {
+      min: 1,
+      max: MAX_OVERS_PER_INNINGS,
+    });
+    if (!oversCheck.ok) {
+      setError(oversCheck.error);
+      return;
+    }
+    const bpoCheck = validateDeliveryRunCount(rulesConfig.ballsPerOver, 'Balls per over', {
+      min: 1,
+      max: MAX_BALLS_PER_OVER,
+    });
+    if (!bpoCheck.ok) {
+      setError(bpoCheck.error);
+      return;
+    }
+
+    setRulesConfig((prev) => ({
+      ...prev,
+      mode,
+      playersPerSide:
+        mode === 'casual'
+          ? Math.max(maxPlayersOnPitch, 1)
+          : Math.max(prev.playersPerSide, maxPlayersOnPitch, 1),
+    }));
+    setStep('rules');
+  };
+
+  const handleProceedToOpeners = () => {
+    setError('');
+    const { sideA, sideB } = resolvedSides;
+    if (!sideA || !sideB) {
+      setError('Select two different teams to start.');
+      return;
+    }
+    const validated = validateMatchRulesConfig({ ...rulesConfig, mode });
+    if (!validated.ok) {
+      setError(validated.error);
+      return;
+    }
+    const minPlayers = validated.config.lastManBatting ? 1 : 2;
+    if (sideA.playerIds.length < minPlayers || sideB.playerIds.length < 1) {
+      setError(
+        validated.config.lastManBatting
           ? 'Add at least 1 player to each side.'
           : 'Add at least 2 players to each side (or enable Last Man Batting).'
       );
       return;
     }
-    const safeOvers = clampInt(oversPerInnings, 1, 99, 10);
-    const safeBpo = clampInt(ballsPerOver, 1, 12, 6);
-    if (!Number.isInteger(oversPerInnings) || oversPerInnings < 1 || oversPerInnings > 99) {
-      setError('Overs per innings must be a whole number between 1 and 99.');
+    if (validated.config.playersPerSide < maxPlayersOnPitch) {
+      setError(
+        `Players per side (${validated.config.playersPerSide}) cannot be less than the selected squad size (${maxPlayersOnPitch}).`
+      );
       return;
     }
-    if (!Number.isInteger(ballsPerOver) || ballsPerOver < 1 || ballsPerOver > 12) {
-      setError('Balls per over must be a whole number between 1 and 12.');
-      return;
-    }
-    if (maxOversPerBowler.trim()) {
-      const parsedCap = Number(maxOversPerBowler);
-      if (!Number.isInteger(parsedCap) || parsedCap < 1 || parsedCap > safeOvers) {
-        setError(`Max overs per bowler must be a whole number between 1 and ${safeOvers}.`);
-        return;
-      }
-    }
-    setOversPerInnings(safeOvers);
-    setBallsPerOver(safeBpo);
+    setRulesConfig(validated.config);
 
     const batSide = battingFirstIsA ? sideA : sideB;
     const bowlSide = battingFirstIsA ? sideB : sideA;
@@ -214,11 +256,23 @@ export const MatchSetupView: React.FC<MatchSetupViewProps> = ({
     if (submitting) return;
     setError('');
     if (!resolvedSides.sideA || !resolvedSides.sideB || !battingFirstSide || !bowlingFirstSide) return;
+
+    const validated = validateMatchRulesConfig({ ...rulesConfig, mode });
+    if (!validated.ok) {
+      setError(validated.error);
+      return;
+    }
+    if (validated.config.playersPerSide < maxPlayersOnPitch) {
+      setError(
+        `Players per side (${validated.config.playersPerSide}) cannot be less than the selected squad size (${maxPlayersOnPitch}).`
+      );
+      return;
+    }
     if (!strikerId) {
       setError('Select the opening striker.');
       return;
     }
-    if (!lastManBatting && (!nonStrikerId || nonStrikerId === strikerId)) {
+    if (!validated.config.lastManBatting && (!nonStrikerId || nonStrikerId === strikerId)) {
       setError('Select two different opening batters.');
       return;
     }
@@ -231,33 +285,7 @@ export const MatchSetupView: React.FC<MatchSetupViewProps> = ({
     try {
       const now = Date.now();
       const matchId = generateId('m');
-      const maxPlayersOnPitch = Math.max(
-        resolvedSides.sideA.playerIds.length,
-        resolvedSides.sideB.playerIds.length
-      );
-      const safeOvers = clampInt(oversPerInnings, 1, 99, 10);
-      const safeBpo = clampInt(ballsPerOver, 1, 12, 6);
-      const parsedBowlerCap = maxOversPerBowler.trim() ? Number(maxOversPerBowler) : undefined;
-      const safeBowlerCap =
-        parsedBowlerCap !== undefined && Number.isFinite(parsedBowlerCap) && parsedBowlerCap > 0
-          ? clampInt(parsedBowlerCap, 1, safeOvers, 1)
-          : undefined;
-      const config: MatchConfig = {
-        mode,
-        oversPerInnings: safeOvers,
-        ballsPerOver: safeBpo,
-        playersPerSide:
-          mode === 'casual'
-            ? maxPlayersOnPitch
-            : Math.max(maxPlayersOnPitch, clampInt(playersPerSide, 1, 15, 11)),
-        lastManBatting,
-        widePenalty: clampInt(widePenalty, 0, 5, 1),
-        noBallPenalty: clampInt(noBallPenalty, 0, 5, 1),
-        reballWides,
-        reballNoBalls,
-        freeHitOnNoBall,
-        maxOversPerBowler: safeBowlerCap,
-      };
+      const config: MatchConfig = validated.config;
 
       const sideA: MatchSide =
         mode === 'casual' ? { ...resolvedSides.sideA, id: `${matchId}_a` } : resolvedSides.sideA;
@@ -315,7 +343,13 @@ export const MatchSetupView: React.FC<MatchSetupViewProps> = ({
       <div className="flex items-center gap-3">
         <button
           type="button"
-          onClick={step === 'openers' ? () => setStep('setup') : onCancel}
+          onClick={
+            step === 'openers'
+              ? () => setStep('rules')
+              : step === 'rules'
+                ? () => setStep('setup')
+                : onCancel
+          }
           className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl border border-[#DFE4E1] dark:border-[#23302A] bg-white dark:bg-[#131B17] text-[#111815] dark:text-[#F1F5F3]"
           aria-label="Go back"
         >
@@ -323,12 +357,18 @@ export const MatchSetupView: React.FC<MatchSetupViewProps> = ({
         </button>
         <div>
           <h1 className="font-display text-3xl md:text-4xl font-bold leading-none text-[#111815] dark:text-[#F1F5F3]">
-            {step === 'setup' ? 'New Match' : 'Select Openers'}
+            {step === 'setup'
+              ? 'New Match'
+              : step === 'rules'
+                ? 'Match Rules'
+                : 'Select Openers'}
           </h1>
           <p className="text-xs text-[#526059] dark:text-[#8FA098] mt-1">
             {step === 'setup'
-              ? 'Step 1 of 2 · Teams, format & toss'
-              : `Step 2 of 2 · ${battingFirstSide?.name} batting first`}
+              ? 'Step 1 of 3 · Teams, format & toss'
+              : step === 'rules'
+                ? 'Step 2 of 3 · Configure extras, dismissals & limits'
+                : `Step 3 of 3 · ${battingFirstSide?.name} batting first`}
           </p>
         </div>
       </div>
@@ -597,20 +637,15 @@ export const MatchSetupView: React.FC<MatchSetupViewProps> = ({
             </section>
           )}
 
-          {/* Overs & Rules Configuration */}
+          {/* Format Quick Settings (Full rules configured in Step 2) */}
           <section className="rounded-2xl bg-white dark:bg-[#131B17] border border-[#DFE4E1] dark:border-[#23302A] p-5 space-y-4">
-            <div className="flex items-center justify-between">
+            <div className="flex items-center justify-between gap-2">
               <h2 className="font-display text-xl font-bold text-[#111815] dark:text-[#F1F5F3]">
-                Format & Rules
+                Format
               </h2>
-              <button
-                type="button"
-                onClick={() => setShowAdvancedRules((v) => !v)}
-                className="inline-flex items-center gap-1.5 text-xs font-medium text-[#0E6B47] dark:text-[#22A06B]"
-              >
-                <Settings2 className="w-3.5 h-3.5" />
-                <span>{showAdvancedRules ? 'Hide custom rules' : 'Custom rules'}</span>
-              </button>
+              <span className="text-xs text-[#526059] dark:text-[#8FA098]">
+                Detailed rules in next step
+              </span>
             </div>
 
             <div className="flex items-center gap-2 flex-wrap">
@@ -618,9 +653,9 @@ export const MatchSetupView: React.FC<MatchSetupViewProps> = ({
                 <button
                   key={ov}
                   type="button"
-                  onClick={() => setOversPerInnings(ov)}
+                  onClick={() => setRulesConfig((prev) => ({ ...prev, oversPerInnings: ov }))}
                   className={`min-h-[40px] px-3.5 rounded-xl text-xs font-mono-num font-semibold border transition-colors ${
-                    oversPerInnings === ov
+                    rulesConfig.oversPerInnings === ov
                       ? 'bg-[#0E6B47] dark:bg-[#22A06B] text-white border-[#0E6B47] dark:border-[#22A06B]'
                       : 'border-[#DFE4E1] dark:border-[#23302A] text-[#111815] dark:text-[#F1F5F3]'
                   }`}
@@ -630,7 +665,7 @@ export const MatchSetupView: React.FC<MatchSetupViewProps> = ({
               ))}
             </div>
 
-            <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
+            <div className="grid grid-cols-2 gap-3">
               <div>
                 <label className="block text-xs font-medium text-[#526059] dark:text-[#8FA098] mb-1">
                   Overs / innings
@@ -638,9 +673,15 @@ export const MatchSetupView: React.FC<MatchSetupViewProps> = ({
                 <input
                   type="number"
                   min={1}
-                  max={99}
-                  value={oversPerInnings}
-                  onChange={(e) => setOversPerInnings(clampInt(Number(e.target.value), 1, 99, 1))}
+                  max={MAX_OVERS_PER_INNINGS}
+                  step={1}
+                  value={Number.isFinite(rulesConfig.oversPerInnings) ? rulesConfig.oversPerInnings : ''}
+                  onChange={(e) =>
+                    setRulesConfig((prev) => ({
+                      ...prev,
+                      oversPerInnings: e.target.value === '' ? Number.NaN : Number(e.target.value),
+                    }))
+                  }
                   className="w-full min-h-[44px] px-3.5 rounded-xl bg-[#F4F6F5] dark:bg-[#0B110E] border border-[#DFE4E1] dark:border-[#23302A] text-sm font-mono-num"
                 />
               </div>
@@ -651,98 +692,19 @@ export const MatchSetupView: React.FC<MatchSetupViewProps> = ({
                 <input
                   type="number"
                   min={1}
-                  max={12}
+                  max={MAX_BALLS_PER_OVER}
                   step={1}
-                  value={ballsPerOver}
-                  onChange={(e) => setBallsPerOver(clampInt(Number(e.target.value), 1, 12, 6))}
-                  className="w-full min-h-[44px] px-3.5 rounded-xl bg-[#F4F6F5] dark:bg-[#0B110E] border border-[#DFE4E1] dark:border-[#23302A] text-sm font-mono-num"
-                />
-              </div>
-              <div>
-                <label className="block text-xs font-medium text-[#526059] dark:text-[#8FA098] mb-1">
-                  Max overs / bowler
-                </label>
-                <input
-                  type="number"
-                  min={1}
-                  max={99}
-                  value={maxOversPerBowler}
-                  onChange={(e) => setMaxOversPerBowler(e.target.value)}
-                  placeholder="No limit"
+                  value={Number.isFinite(rulesConfig.ballsPerOver) ? rulesConfig.ballsPerOver : ''}
+                  onChange={(e) =>
+                    setRulesConfig((prev) => ({
+                      ...prev,
+                      ballsPerOver: e.target.value === '' ? Number.NaN : Number(e.target.value),
+                    }))
+                  }
                   className="w-full min-h-[44px] px-3.5 rounded-xl bg-[#F4F6F5] dark:bg-[#0B110E] border border-[#DFE4E1] dark:border-[#23302A] text-sm font-mono-num"
                 />
               </div>
             </div>
-
-            {showAdvancedRules && (
-              <div className="pt-3 border-t border-[#DFE4E1] dark:border-[#23302A] space-y-4">
-                <div className="grid grid-cols-3 gap-3">
-                  <div>
-                    <label className="block text-xs font-medium text-[#526059] dark:text-[#8FA098] mb-1">
-                      Wide penalty
-                    </label>
-                    <input
-                      type="number"
-                      min={0}
-                      max={5}
-                      value={widePenalty}
-                      onChange={(e) => setWidePenalty(clampInt(Number(e.target.value), 0, 5, 0))}
-                      className="w-full min-h-[40px] px-3 rounded-xl bg-[#F4F6F5] dark:bg-[#0B110E] border border-[#DFE4E1] dark:border-[#23302A] text-sm font-mono-num"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs font-medium text-[#526059] dark:text-[#8FA098] mb-1">
-                      No-ball penalty
-                    </label>
-                    <input
-                      type="number"
-                      min={0}
-                      max={5}
-                      step={1}
-                      value={noBallPenalty}
-                      onChange={(e) => setNoBallPenalty(clampInt(Number(e.target.value), 0, 5, 0))}
-                      className="w-full min-h-[40px] px-3 rounded-xl bg-[#F4F6F5] dark:bg-[#0B110E] border border-[#DFE4E1] dark:border-[#23302A] text-sm font-mono-num"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs font-medium text-[#526059] dark:text-[#8FA098] mb-1">
-                      Players / side
-                    </label>
-                    <input
-                      type="number"
-                      min={1}
-                      max={15}
-                      step={1}
-                      value={playersPerSide}
-                      onChange={(e) => setPlayersPerSide(clampInt(Number(e.target.value), 1, 15, 11))}
-                      className="w-full min-h-[40px] px-3 rounded-xl bg-[#F4F6F5] dark:bg-[#0B110E] border border-[#DFE4E1] dark:border-[#23302A] text-sm font-mono-num"
-                    />
-                  </div>
-                </div>
-
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-sm">
-                  {[
-                    { label: 'Last man batting (casual)', checked: lastManBatting, set: setLastManBatting },
-                    { label: 'Free hit on no-ball', checked: freeHitOnNoBall, set: setFreeHitOnNoBall },
-                    { label: 'Re-bowl wides', checked: reballWides, set: setReballWides },
-                    { label: 'Re-bowl no-balls', checked: reballNoBalls, set: setReballNoBalls },
-                  ].map((item) => (
-                    <label
-                      key={item.label}
-                      className="flex items-center justify-between min-h-[44px] px-3.5 rounded-xl bg-[#F4F6F5] dark:bg-[#0B110E] cursor-pointer"
-                    >
-                      <span>{item.label}</span>
-                      <input
-                        type="checkbox"
-                        checked={item.checked}
-                        onChange={(e) => item.set(e.target.checked)}
-                        className="w-4 h-4 accent-[#0E6B47]"
-                      />
-                    </label>
-                  ))}
-                </div>
-              </div>
-            )}
           </section>
 
           {/* Toss */}
@@ -815,6 +777,24 @@ export const MatchSetupView: React.FC<MatchSetupViewProps> = ({
 
           <button
             type="button"
+            onClick={handleProceedToRules}
+            className="w-full min-h-[52px] rounded-2xl bg-[#0E6B47] hover:bg-[#0A5739] dark:bg-[#22A06B] dark:hover:bg-[#1B8A5B] text-white text-base font-semibold transition-colors"
+          >
+            Next: Match Rules
+          </button>
+        </div>
+      ) : step === 'rules' ? (
+        <div className="space-y-6">
+          <MatchRulesEditor
+            value={rulesConfig}
+            onChange={(next) => {
+              setError('');
+              setRulesConfig(next);
+            }}
+            minPlayersPerSide={Math.max(1, maxPlayersOnPitch)}
+          />
+          <button
+            type="button"
             onClick={handleProceedToOpeners}
             className="w-full min-h-[52px] rounded-2xl bg-[#0E6B47] hover:bg-[#0A5739] dark:bg-[#22A06B] dark:hover:bg-[#1B8A5B] text-white text-base font-semibold transition-colors"
           >
@@ -849,14 +829,14 @@ export const MatchSetupView: React.FC<MatchSetupViewProps> = ({
 
               <div>
                 <label className="block text-xs font-medium text-[#526059] dark:text-[#8FA098] mb-1">
-                  Non-striker {lastManBatting ? '(optional)' : ''}
+                  Non-striker {rulesConfig.lastManBatting ? '(optional)' : ''}
                 </label>
                 <select
                   value={nonStrikerId}
                   onChange={(e) => setNonStrikerId(e.target.value)}
                   className="w-full min-h-[48px] px-3 rounded-xl bg-[#F4F6F5] dark:bg-[#0B110E] border border-[#DFE4E1] dark:border-[#23302A] text-sm"
                 >
-                  <option value="">{lastManBatting ? 'None (solo batting)' : 'Select non-striker...'}</option>
+                  <option value="">{rulesConfig.lastManBatting ? 'None (solo batting)' : 'Select non-striker...'}</option>
                   {battingFirstSide?.playerIds
                     .filter((id) => id !== strikerId)
                     .map((id) => (

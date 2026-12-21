@@ -4,9 +4,11 @@ import type { DeliveryEvent, Match, Player } from '../types/cricket';
 import {
   buildMatchTextSummary,
   computeInnings,
+  getExternalFieldingPenaltyRuns,
   getMatchSidesForInnings,
 } from '../engine/scoring';
 import {
+  getDeduplicatedDidNotBat,
   getDeliveryDismissalDisplay,
   getOverBowlerNames,
 } from '../utils/scoringUi';
@@ -44,7 +46,16 @@ export const ScorecardView: React.FC<ScorecardViewProps> = ({
 
   const inn1Sides = getMatchSidesForInnings(match, 1);
   const inn1 = useMemo(
-    () => computeInnings(match.inningsMeta[1], deliveries, inn1Sides.battingSide, match.config, playerNameMap),
+    () =>
+      computeInnings(
+        match.inningsMeta[1],
+        deliveries,
+        inn1Sides.battingSide,
+        match.config,
+        playerNameMap,
+        undefined,
+        getExternalFieldingPenaltyRuns(deliveries, 1)
+      ),
     [match, deliveries, inn1Sides.battingSide, playerNameMap]
   );
 
@@ -57,15 +68,17 @@ export const ScorecardView: React.FC<ScorecardViewProps> = ({
       inn2Sides.battingSide,
       match.config,
       playerNameMap,
-      inn1.totalRuns + 1
+      inn1.totalRuns + 1,
+      getExternalFieldingPenaltyRuns(deliveries, 2)
     );
   }, [match, deliveries, inn2Sides.battingSide, playerNameMap, inn1.totalRuns]);
 
   const activeInn = selectedInnings === 2 && inn2 ? inn2 : inn1;
   const activeSides = selectedInnings === 2 && inn2 ? inn2Sides : inn1Sides;
 
-  const didNotBat = activeSides.battingSide.playerIds.filter(
-    (id) => !activeInn.battingOrder.includes(id)
+  const didNotBat = getDeduplicatedDidNotBat(
+    activeSides.battingSide.playerIds,
+    activeInn.battingOrder
   );
 
   const handleCopySummary = async () => {
@@ -268,7 +281,8 @@ export const ScorecardView: React.FC<ScorecardViewProps> = ({
               <div className="flex items-center justify-between gap-4">
                 <span className="text-[#526059] dark:text-[#8FA098]">Extras</span>
                 <span className="font-mono-num font-semibold">
-                  {activeInn.extras.total} (wd {activeInn.extras.wides}, nb {activeInn.extras.noBalls}, b {activeInn.extras.byes}, lb {activeInn.extras.legByes})
+                  {activeInn.extras.total} (wd {activeInn.extras.wides}, nb {activeInn.extras.noBalls}, b {activeInn.extras.byes}, lb {activeInn.extras.legByes}
+                  {activeInn.extras.penalties > 0 ? `, pen ${activeInn.extras.penalties}` : ''})
                 </span>
               </div>
               <div className="flex items-center justify-between gap-4 font-semibold text-sm pt-1 border-t border-[#DFE4E1] dark:border-[#23302A]">
@@ -360,9 +374,21 @@ export const ScorecardView: React.FC<ScorecardViewProps> = ({
                     <div key={i} className="flex items-center justify-between py-1 border-b border-[#DFE4E1]/60 dark:border-[#23302A]/60 last:border-0">
                       <span className="truncate pr-2">
                         {playerMap.get(pt.batter1Id)?.shortName || 'Batter'} &amp; {playerMap.get(pt.batter2Id)?.shortName || 'Batter'}
+                        {pt.endedReason === 'retired-hurt' && (
+                          <span className="ml-1.5 text-[10px] text-[#B45309] dark:text-[#F59E0B] font-medium">
+                            (ret. hurt)
+                          </span>
+                        )}
+                        {pt.resumed && (
+                          <span className="ml-1.5 text-[10px] text-[#0E6B47] dark:text-[#22A06B] font-medium">
+                            (resumed)
+                          </span>
+                        )}
                       </span>
                       <span className="font-mono-num font-semibold shrink-0">
-                        {pt.runs} <span className="font-normal text-[#526059] dark:text-[#8FA098]">({pt.balls})</span>
+                        {pt.runs}
+                        {pt.endedReason === 'retired-hurt' ? '*' : ''}{' '}
+                        <span className="font-normal text-[#526059] dark:text-[#8FA098]">({pt.balls})</span>
                       </span>
                     </div>
                   ))}
