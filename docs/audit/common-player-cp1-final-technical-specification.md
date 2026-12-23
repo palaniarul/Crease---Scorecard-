@@ -1,7 +1,7 @@
 # Common Player — CP-1 Final Technical Specification (Membership Model Correction)
 
-**Specification Timestamp:** `2026-12-24 02:18:08 IST` (`2026-12-23 20:48:08 UTC`)  
-**Status:** Design Correction Complete — **Read-Only Design Spec (CP-1 Coding NOT Started)**  
+**Specification Timestamp:** `2026-12-24 02:24:56 IST` (`2026-12-23 20:54:56 UTC`)  
+**Status:** Final Clarification Pass Complete — **Read-Only Design Spec (CP-1 Coding NOT Started)**  
 **Target Repository:** `https://github.com/palaniarul/Crease---Scorecard-`  
 **Canonical Spec Path:** `docs/audit/common-player-cp1-final-technical-specification.md` *(uncommitted, not pushed)*  
 **Prior Reports Preserved Untouched:**
@@ -25,9 +25,10 @@ The CP-1 model strictly separates **five independent concepts**:
 | --- | --- | --- | --- |
 | **1. Team membership** | Whether `playerId` belongs to a side's match-time roster (`memberIds`). | **YES** — a CP may be a member of both `sideA` and `sideB`. | `MatchSide.playerIds` + `membershipHistory` (`add-side` / `remove`) |
 | **2. Match-time availability / eligibility** | Whether a member is currently available/eligible to be selected for that side (`eligibleIds`). | **YES** — a CP may be eligible on **both** `sideA` and `sideB` simultaneously. | `membershipHistory` (`activate-side` / `deactivate-side`) |
-| **3. Active batting participation** | Currently occupying striker, non-striker, or incoming-batter role for `battingSideId`. | **NO** — exclusive per-delivery role. | Scoring engine state / CP-1 validation input |
-| **4. Active bowling participation** | Currently bowling the delivery (`bowlerId`) or an unfinished over (`currentBowlerId`) for `bowlingSideId`. | **NO** — incompatible with batting on the same delivery/state. | Scoring engine state / CP-1 validation input |
-| **5. Active fielding participation** | Credited fielder/keeper on a delivery (`fielderId`) for `bowlingSideId`. | **NO** — incompatible with batting on the same delivery. | Scoring engine state / CP-1 validation input |
+| **3. Active batting participation** | Currently occupying the crease (`strikerId`, `nonStrikerId`) on a delivery for `battingSideId`. | **NO** — exclusive per-delivery role. | Scoring engine state / CP-1 validation input |
+| **3b. Pending incoming-batter selection** | Candidate batter chosen to fill a crease vacancy (`pendingIncomingBatterId`) **before** entering play. Not yet an active batting appearance. | **NO** active appearance yet — validated before promotion to active crease role. | UI / scoring transition state / CP-1 validation input |
+| **4. Active bowling participation** | Currently bowling the delivery (`bowlerId`) or committed to an unfinished over (`currentUnfinishedOverBowlerId`) for `bowlingSideId`. | **NO** — incompatible with active batting or entering play on the same state/delivery. | Scoring engine state / CP-1 validation input |
+| **5. Active fielding participation** | Credited fielder/keeper on a delivery (`fielderId`) for `bowlingSideId`. | **NO** — incompatible with active batting on the same delivery. | Scoring engine state / CP-1 validation input |
 
 **Corrected Core Invariant:**
 > **Prohibition applies strictly to incompatible simultaneous participation** (e.g., batting and bowling, or batting and fielding on the same delivery / unfinished-over conflict) — **never** to dual team roster membership or dual team eligibility.
@@ -92,8 +93,8 @@ Additive optional fields on existing interfaces (Dexie stays on **v2**; Backup v
   - `bowlerReplacementReason?: BowlerReplacementReason;`
 - `Match` (`src/types/cricket.ts:186`):
   - `commonPlayerMode?: CommonPlayerMode;` (`undefined` or `'none'` = strict legacy mode)
-  - `commonPlayerIds?: string[];` (explicit CP classification list; `"(CP)"` is display-only)
-  - `membershipHistory?: MatchMembershipEvent[];` (append-only timeline)
+  - `commonPlayerIds?: string[];` (**initial pre-match** Common Player set only, effective from `deliveryCount = 0`; mid-match promotions **must never** be appended here)
+  - `membershipHistory?: MatchMembershipEvent[];` (append-only timeline; mid-match Common Player classification uses `'promote-common'`)
 
 No changes to `Player`, `Team`, or `MatchSide`. Zero new player identities ever created.
 
@@ -130,13 +131,19 @@ Player `P1` starts on Team A (`sideA.playerIds = ['P1', 'P2', 'P3']`). Team B st
    - **At `k = 0..23` (historical replay):** `P1` is **still** a member & eligible on both A and B; all completed deliveries keep original attribution.
    - **At `k >= 24`:** `P1` is removed from Team A's future `memberIds`/`eligibleIds`, while remaining a full member & eligible on Team B with unified identity and history intact.
 
-### Explicit Common Player Classification Rules
+### Explicit Common Player Classification Rules (No Retrospective `"(CP)"` — D6.15)
 - `commonPlayerMode` absent or `'none'` → **strict legacy mode**: `isCommonPlayerInMatch` is **always `false`**, no `"(CP)"` shown, no roster replay performed, overlapping legacy rosters are **never** auto-promoted.
-- `commonPlayerMode === 'explicit'` → `isCommonPlayerInMatch(match, playerId, atDeliveryCount?)` is `true` **if and only if** `playerId` is in `match.commonPlayerIds` **or** has a `promote-common` event in `match.membershipHistory` with `effectiveAfterDeliveryCount <= atDeliveryCount` (or anywhere in history when `atDeliveryCount` is omitted).
+- **`match.commonPlayerIds`** represents **ONLY the initial pre-match Common Player set**, effective from `deliveryCount = 0` onward.
+- **Mid-match introductions** (after `deliveryCount > 0`) **MUST** be recorded solely through a `promote-common` event in `match.membershipHistory` with `effectiveAfterDeliveryCount = k` — CP-4 must **never** mutate `match.commonPlayerIds` during an ongoing match.
+- **`isCommonPlayerInMatch(match, playerId, atDeliveryCount)`** resolves classification strictly as of the requested historical delivery count:
+  - Returns `true` **if and only if** `match.commonPlayerMode === 'explicit'` **AND** (`initialCommonPlayerIds.has(playerId)` **OR** a `promote-common` event exists for `playerId` with `effectiveAfterDeliveryCount <= atDeliveryCount`).
+  - A mid-match promotion at `k = 12` returns **`false`** for `atDeliveryCount = 0..11` and **`true`** for `atDeliveryCount >= 12` — **zero retrospective `"(CP)"` display** on earlier deliveries or historical views.
+  - When `atDeliveryCount` is omitted (final/latest match summary views only), returns `true` iff in `initialCommonPlayerIds` OR promoted anywhere in `membershipHistory`. Historical/per-delivery callers **must** always pass exact `atDeliveryCount`.
+- **Dual-presence determinism:** If the same `playerId` appears in **both** `match.commonPlayerIds` and a later `promote-common` event, the initial `commonPlayerIds` entry governs from `deliveryCount = 0` onward; the later `promote-common` event is idempotent (emits warning `duplicate-promote-common` in replay `issues`, never delays or resets classification).
 
-### Where Active Role-State Tracking Lives
-- **CP-1 (`commonPlayer.ts`):** Pure validation accepts **explicit role inputs** (`strikerId`, `nonStrikerId`, `incomingBatterId`, `bowlerId`, `fielderId`, `currentUnfinishedOverBowlerId`, `lastOverBowlerId`, etc.) — does **not** persist or simulate match runtime state.
-- **CP-3 / CP-4 (`scoring.ts`, `LiveScoringView.tsx`):** Tracks live active roles ball-by-ball and passes those snapshots into CP-1 validation helpers.
+### Where Active & Pending Role-State Tracking Lives
+- **CP-1 (`commonPlayer.ts`):** Pure validation accepts **explicit role inputs**: active crease roles (`strikerId`, `nonStrikerId`), optional pending selection (`pendingIncomingBatterId`), bowling/fielding roles (`bowlerId`, `fielderId`), and explicit unfinished-over commitment (`currentUnfinishedOverBowlerId`). Never invents or simulates runtime state it cannot observe.
+- **CP-3 / CP-4 (`scoring.ts`, `LiveScoringView.tsx`):** Tracks live active roles ball-by-ball and passes those snapshots (and `pendingIncomingBatterId` only during vacancy selection) into CP-1 validation helpers.
 
 ---
 
@@ -150,13 +157,20 @@ Verified in `src/engine/scoring.ts:330–344`: the existing `DeliveryEvent` tabl
 Per the approved Common Player design:
 - **The effective sequence counts bowled delivery events, INCLUDING wides and no-balls.**
 - **Non-delivery match events (`retired-hurt`, `retired-out`, `timed-out`) do NOT increment the delivery count automatically.**
-- `countBowledDeliveries(deliveries, isNonDeliveryEvent)` returns the integer count `k >= 0` of bowled deliveries (legal + wide + no-ball + bye + leg-bye) before the target moment:
-  - **Before ball 1 of Innings 1:** `k = 0` → events with `effectiveAfterDeliveryCount = 0` apply before ball 1.
-  - **After a wide or no-ball:** `k` **does** increment by 1 → membership change recorded before the re-ball takes effect immediately before that next delivery.
-  - **Between Innings 1 and Innings 2:** `k = total bowled deliveries in Innings 1` → applies before the 1st bowled delivery of Innings 2.
-  - **After a non-delivery event (`retired-hurt` / `retired-out` / `timed-out`):** `k` does **not** change automatically.
+- **Explicit boundary semantics:**
+  - `effectiveAfterDeliveryCount = 0` applies **before the 1st bowled delivery** (`deliveryCountBefore = 0`).
+  - `effectiveAfterDeliveryCount = k` applies **after `k` completed bowled delivery events** and **before bowled delivery `k + 1`**.
+  - Replay at `deliveryCountBefore` applies **all** membership events with `effectiveAfterDeliveryCount <= deliveryCountBefore` and ignores all events with `effectiveAfterDeliveryCount > deliveryCountBefore`.
+- **`countBowledDeliveries(deliveriesPrefix, isNonDeliveryEvent)` prefix contract:**
+  - Counts **ONLY** the chronological delivery prefix supplied by its caller (e.g., `deliveries.slice(0, index)` when computing the boundary before delivery at `index`).
+  - Takes no hidden end-index/filter parameter and **must never** inspect or count future deliveries beyond the supplied prefix.
+  - Wides and no-balls **do** increment the count (`!isNonDeliveryEvent(d)` is `true`).
+  - Non-delivery match events (`retired-hurt`, `retired-out`, `timed-out`) do **not** increment the count.
+  - **Before ball 1 of Innings 1:** `countBowledDeliveries([], fn) === 0` → events with `effectiveAfterDeliveryCount = 0` apply.
+  - **After a wide or no-ball:** `k` increments by `1` → membership change before the re-ball takes effect immediately before that next delivery.
+  - **Between Innings 1 and Innings 2:** `k = countBowledDeliveries(innings1Events, fn)` → applies immediately before the 1st bowled delivery of Innings 2.
 
-*(Integration note for CP-3: existing `DeliveryEvent.sequence` remains untouched for DB ordering; CP-3 computes each delivery's ordinal bowled-delivery index `0, 1, 2, ...` on replay via `!isNonDeliveryMatchEvent(d)`.)*
+*(Integration note for CP-3: existing `DeliveryEvent.sequence` remains untouched for DB ordering; CP-3 computes each delivery's ordinal prefix count `0, 1, 2, ...` on replay via `!isNonDeliveryMatchEvent(d)`.)*
 
 ### Same-Sequence Ordering (No Optional `order` Field)
 **The optional `order` field is removed.** Ordering is strictly two-key and deterministic:
@@ -165,7 +179,7 @@ Per the approved Common Player design:
 3. `recordedAt` is **never** used for ordering.
 
 **Atomic Multi-Event Transitions:**  
-When one user action emits multiple events at the same `effectiveAfterDeliveryCount` (e.g., `[promote-common, add-side]`), CP-4 must append the entire array slice inside a single Dexie `rw` transaction so partial half-applied states are never persisted. Replay evaluates events sequentially in append order and snapshots state strictly **between** deliveries (after applying all events with `effectiveAfterDeliveryCount <= deliveryIndexBefore`).
+When one user action emits multiple events at the same `effectiveAfterDeliveryCount` (e.g., `[promote-common, add-side]`), CP-4 must append the entire array slice inside a single Dexie `rw` transaction so partial half-applied states are never persisted. Replay evaluates events sequentially in append order and snapshots state strictly **between** deliveries (after applying all events with `effectiveAfterDeliveryCount <= deliveryCountBefore`).
 
 ---
 
@@ -175,12 +189,14 @@ When one user action emits multiple events at the same `effectiveAfterDeliveryCo
 | --- | --- | --- |
 | Batting side & bowling side | `resolveDeliverySides(match, delivery)` — both explicit valid & distinct → `'explicit'`; both absent → `'legacy-innings'`; only one or invalid → error | Reject (`partial-explicit-sides` / `invalid-explicit-sides`) |
 | Dual membership check | `P1` being in both `eligibleIds[A]` and `eligibleIds[B]` is **valid** | **Allowed** |
-| Batting role eligibility | `strikerId`, `nonStrikerId` (if set), `incomingBatterId` (if set) must be in `eligibleIds[battingSideId]` at `deliveryCountBefore` (explicit CP mode); `strikerId !== nonStrikerId` | Reject (`batter-not-eligible-on-side` / `duplicate-crease-batter`) |
+| Active batting role eligibility | `strikerId` and `nonStrikerId` (if set) must be in `eligibleIds[battingSideId]` at `deliveryCountBefore` (explicit CP mode); `strikerId !== nonStrikerId` | Reject (`batter-not-eligible-on-side` / `duplicate-crease-batter`) |
+| Pending incoming-batter selection | `pendingIncomingBatterId` (when provided) must be in `eligibleIds[battingSideId]` at `deliveryCountBefore` and distinct from remaining active batter(s). **Does NOT record an active batting appearance** until promoted to `strikerId`/`nonStrikerId` on an actual delivery. | Reject (`pending-batter-not-eligible-on-side` / `duplicate-crease-batter`) |
 | Bowling & fielding eligibility | `bowlerId` and `fielderId` (if set) must be in `eligibleIds[bowlingSideId]` at `deliveryCountBefore` (explicit CP mode) | Reject (`bowler-not-eligible-on-side` / `fielder-not-eligible-on-side`) |
-| Simultaneous bat & bowl | `bowlerId` must not equal any active batting role (`strikerId`, `nonStrikerId`, `incomingBatterId`) on the same delivery | Reject (`simultaneous-bat-and-bowl`) |
-| Simultaneous bat & field | `fielderId` (when set) must not equal any active batting role (`strikerId`, `nonStrikerId`, `incomingBatterId`) on the same delivery | Reject (`simultaneous-bat-and-field`) |
+| Simultaneous bat & bowl | Active `bowlerId` must not equal active `strikerId` or `nonStrikerId` on the same delivery; `pendingIncomingBatterId` cannot enter batting while equal to `bowlerId` on the same delivery | Reject (`simultaneous-bat-and-bowl`) |
+| Simultaneous bat & field | `fielderId` (when set) must not equal active `strikerId` or `nonStrikerId` on the same delivery | Reject (`simultaneous-bat-and-field`) |
+| Unfinished-over bowler entering batting | If `pendingIncomingBatterId` (or an active batter) equals `currentUnfinishedOverBowlerId` while **other** eligible batters exist, block entry until an explicit replacement bowler is selected | Reject (`bowler-committed-to-unfinished-over`, `requiresExplicitBowlerReplacement: true`) |
 | CP batting in both innings | Permitted — eligibility is scoped to `(inningsNumber, battingSideId)`; prior innings batting never blocks opposing side batting | **Allowed** |
-| Sole remaining batter conflict | If `isSoleRemainingBatterConflict === true` (or `remainingEligibleBatters.length === 1` and that batter is `currentUnfinishedOverBowlerId` / active bowling role), emit explicit action-required issue | `{ blocked: true, code: 'sole-remaining-batter-requires-bowler-replacement', requiresExplicitBowlerReplacement: true }` — **never auto-picks bowler** |
+| Sole remaining batter exception | When `remainingEligibleBatters` contains **only** the CP who is currently committed to `currentUnfinishedOverBowlerId`, emit explicit replacement-required result. Scorer must explicitly select a valid replacement bowler **before** the CP enters batting. Completed deliveries keep original bowler attribution; unfinished over is **never** restarted or auto-replaced. | `{ valid: false, requiresExplicitBowlerReplacement: true, issues: [{ code: 'sole-remaining-batter-requires-bowler-replacement', ... }] }` |
 
 ---
 
@@ -231,16 +247,20 @@ const maxWickets =
 1. `isCommonPlayerEnabled(match: Match): boolean`
 2. `sortMembershipEvents(events: readonly MatchMembershipEvent[]): MatchMembershipEvent[]`
    - Sorts by `effectiveAfterDeliveryCount` asc, then original array index asc.
-3. `countBowledDeliveries(deliveries: readonly DeliveryEvent[], isNonDeliveryEvent: (d: DeliveryEvent) => boolean): number`
-   - Counts bowled deliveries (includes wides & no-balls; excludes non-delivery match events).
+3. `countBowledDeliveries(deliveriesPrefix: readonly DeliveryEvent[], isNonDeliveryEvent: (d: DeliveryEvent) => boolean): number`
+   - Counts **only** the chronological prefix supplied by the caller (includes wides & no-balls; excludes non-delivery match events; never inspects future deliveries).
 4. `getMembershipStateAtDeliveryCount(match: Match, deliveryCountBefore: number): MembershipSnapshot`
+   - Applies all events with `effectiveAfterDeliveryCount <= deliveryCountBefore` in `(effectiveAfterDeliveryCount, appendIndex)` order.
    - Returns `{ sideA: { memberIds, eligibleIds }, sideB: { memberIds, eligibleIds }, commonPlayerIds, issues }`.
+   - `commonPlayerIds` in the snapshot contains only initial `match.commonPlayerIds` plus `promote-common` events with `effectiveAfterDeliveryCount <= deliveryCountBefore` (zero retrospective leakage).
    - Legacy mode (`!isCommonPlayerEnabled(match)`) returns deduplicated base `sideA.playerIds` / `sideB.playerIds` with empty `commonPlayerIds` and empty `issues`.
 5. `getEligibleRosterForSideAtDeliveryCount(match: Match, sideId: string, deliveryCountBefore: number): string[]`
 6. `isCommonPlayerInMatch(match: Match, playerId: string, atDeliveryCount?: number): boolean`
+   - With `atDeliveryCount`: returns `true` iff `match.commonPlayerMode === 'explicit'` AND (`initialCommonPlayerIds.has(playerId)` OR `promote-common` exists with `effectiveAfterDeliveryCount <= atDeliveryCount`).
+   - Without `atDeliveryCount`: match-final summary view only (never used for historical delivery rendering).
    - Never infers from legacy overlapping rosters.
 7. `formatPlayerDisplayName(name: string, playerId: string, match: Match, atDeliveryCount?: number): string`
-   - Appends `' (CP)'` only when `isCommonPlayerInMatch` is `true`; never mutates `name`.
+   - Appends `' (CP)'` only when `isCommonPlayerInMatch(match, playerId, atDeliveryCount)` is `true`; never mutates `name`.
 8. `resolveDeliverySides(match: Match, delivery: Pick<DeliveryEvent, 'inningsNumber' | 'battingSideId' | 'bowlingSideId'>): DeliverySideResolution`
    - Explicit both valid & distinct → `'explicit'`; both absent → `'legacy-innings'`; partial/invalid → explicit error result (no silent fallback).
 9. `computeMaxWicketsFromConfig(config: Pick<MatchConfig, 'playersPerSide' | 'lastManBatting' | 'maxWicketsOverride'>, uniqueEligibleBattingCount: number): number`
@@ -250,7 +270,9 @@ const maxWickets =
 11. `getBowlerLegalBallsForSide(match: Match, deliveries: readonly DeliveryEvent[], bowlerId: string, bowlingSideId: string, isLegalDeliveryFn: (d: DeliveryEvent, config: MatchConfig) => boolean): number`
     - Explicitly injected `isLegalDeliveryFn` avoids any import from `scoring.ts`.
 12. `validateCommonPlayerDeliveryEligibility(input: DeliveryEligibilityInput): EligibilityValidationResult`
-    - Accepts explicit snapshots: `match`, `inningsNumber`, `deliveryCountBefore`, `battingSideId`, `bowlingSideId`, `strikerId`, `nonStrikerId?`, `incomingBatterId?`, `bowlerId`, `fielderId?`, `isNewOver`, `isMidOverReplacement`, `explicitlySelectedByScorer?`, `lastOverBowlerIdForSide?`, `bowlerLegalBallsForSide`, `currentUnfinishedOverBowlerId?`, `remainingEligibleBatters?`.
+    - Accepts explicit snapshots: `match`, `inningsNumber`, `deliveryCountBefore`, `battingSideId`, `bowlingSideId`, `strikerId`, `nonStrikerId?`, `pendingIncomingBatterId?` *(never treated as active batting appearance)*, `bowlerId`, `fielderId?`, `isNewOver`, `isMidOverReplacement`, `explicitlySelectedByScorer?`, `lastOverBowlerIdForSide?`, `bowlerLegalBallsForSide`, `currentUnfinishedOverBowlerId?`, `remainingEligibleBatters?`.
+    - Returns `{ valid: boolean; requiresExplicitBowlerReplacement: boolean; issues: EligibilityIssue[] }`.
+    - Result codes include: `partial-explicit-sides`, `invalid-explicit-sides`, `batter-not-eligible-on-side`, `pending-batter-not-eligible-on-side`, `duplicate-crease-batter`, `bowler-not-eligible-on-side`, `fielder-not-eligible-on-side`, `simultaneous-bat-and-bowl`, `simultaneous-bat-and-field`, `bowler-committed-to-unfinished-over`, `sole-remaining-batter-requires-bowler-replacement`, `bowler-bowled-previous-over`, `bowler-team-quota-exceeded`, `replacement-requires-explicit-selection`.
     - Never pretends to compute unavailable runtime state.
 
 *Deferred out of CP-1:* Backup v4 schema validation (`CP-2`), `scoring.ts` wiring / `computeMatchResult` / `reconstructInningsDeliveries` / `PlayerTeamStats` (`CP-3`), setup & live scoring UI + Dexie atomic transactions (`CP-4`), edit/scorecard/profile UI (`CP-5`).
@@ -262,12 +284,12 @@ const maxWickets =
 | Area | Positive | Negative | Boundary |
 | --- | --- | --- | --- |
 | Dual membership & eligibility | Player in both `sideA` & `sideB` simultaneously (`memberIds` & `eligibleIds` on both); `add-side` does not deactivate opposite side; `remove` affects only specified side | `activate-side`/`deactivate-side` on non-member; `duplicate-add-side` warning | Same player added to B at `k=0`, removed from A at `k=10`: still on both at `k=9`, only B at `k=10` |
-| Explicit CP classification & display | `commonPlayerIds` or `promote-common`; `' (CP)'` appended without mutating `name` | Legacy overlapping match (`commonPlayerMode` absent/`'none'`) returns `false`, no `' (CP)'` | `promote-common` at `k=5`: `false` at `k=4`, `true` at `k=5` |
-| Delivery sequence & append ordering | Bowled balls incl. wides & no-balls increment `k`; same-`k` events replay strictly in append order | Non-delivery match events (`retired-hurt`, `retired-out`, `timed-out`) do **not** increment `k` | `recordedAt` timestamps out of order have zero effect; atomic `[promote-common, add-side]` at `k=0` & between innings |
+| Explicit CP classification & display (no retrospective `"(CP)"`) | Initial `commonPlayerIds` effective from `k=0`; mid-match `promote-common` at `k=12` returns `true` for `k >= 12` and appends `' (CP)'` without mutating `name` | Mid-match `promote-common` at `k=12` returns **`false`** and **no `' (CP)'`** at `k=0..11`; legacy overlapping match returns `false` | Player in **both** initial `commonPlayerIds` AND `promote-common` at `k=8`: `true` from `k=0` onward + `duplicate-promote-common` warning (no delayed reset) |
+| Delivery sequence, prefix & append ordering | `effectiveAfterDeliveryCount = 0` applies before ball 1; `= k` applies after `k` bowled balls (incl. wides & no-balls) and before ball `k+1`; same-`k` events retain array append order | Non-delivery match events (`retired-hurt`, `retired-out`, `timed-out`) do **not** increment `k`; future events (`> deliveryCountBefore`) are **never** applied early | `countBowledDeliveries(prefix, fn)` counts only the passed chronological prefix (never future deliveries); `recordedAt` out of order has zero effect |
 | Delivery-side attribution | Explicit both valid & distinct → `'explicit'`; both absent → `'legacy-innings'` | Only one field → `partial-explicit-sides`; unknown or equal side IDs → `invalid-explicit-sides` | Innings 1 vs Innings 2 legacy swap parity |
 | Frozen max wickets | Valid `maxWicketsAtStart` unchanged after post-start `add-side`/`remove`; parity test vs `getMaxWickets` | Invalid `0`, negative, float, `> playersPerSide` fall back cleanly | Dual-member CP counts once per team; `lastManBatting` & `maxWicketsOverride` |
-| Bowling quota & replacement | Per-team legal balls independent for A vs B; mid-over replacement passes with `explicitlySelectedByScorer: true` | Wides (`reballWides:true`), no-balls (`reballNoBalls:true`), non-delivery events excluded; `bowled-previous-over`; `quota-exceeded`; missing explicit selection | `cap * bpo - 1` allowed vs `cap * bpo` blocked; `reballWides:false` counts wide as legal |
-| Batting & active roles | CP bats in Innings 1 (A) & Innings 2 (B) | `bowlerId === strikerId/nonStrikerId`; `fielderId === strikerId/nonStrikerId`; `strikerId === nonStrikerId`; ineligible batter | Sole remaining eligible batter who is currently bowling returns `sole-remaining-batter-requires-bowler-replacement` without auto-selecting bowler |
+| Bowling quota & replacement | Per-team legal balls independent for A vs B; mid-over replacement passes with `explicitlySelectedByScorer: true` | Wides (`reballWides:true`), no-balls (`reballNoBalls:true`), non-delivery events excluded; `bowled-previous-over`; `bowler-team-quota-exceeded`; `replacement-requires-explicit-selection` | `cap * bpo - 1` allowed vs `cap * bpo` blocked; `reballWides:false` counts wide as legal |
+| Pending vs active batting & sole-batter transition | Valid `pendingIncomingBatterId` passes eligibility without recording active batting appearance; CP bats in Innings 1 (A) & Innings 2 (B) | `pendingIncomingBatterId` committed to `currentUnfinishedOverBowlerId` blocked (`bowler-committed-to-unfinished-over`, `requiresExplicitBowlerReplacement: true`); `bowlerId === strikerId/nonStrikerId`; `fielderId === strikerId/nonStrikerId`; `strikerId === nonStrikerId` | Sole remaining eligible batter who is currently bowling returns `valid: false`, `requiresExplicitBowlerReplacement: true`, `sole-remaining-batter-requires-bowler-replacement` — after explicit replacement bowler takes over, CP may enter batting |
 
 ---
 
