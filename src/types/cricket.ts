@@ -37,6 +37,52 @@ export type MatchMode = 'team' | 'casual';
 export type MatchStatus = 'live' | 'innings-break' | 'completed' | 'abandoned';
 export type TossDecision = 'bat' | 'bowl';
 
+export type CommonPlayerMode = 'none' | 'explicit';
+
+export type MatchMembershipAction =
+  | 'add-side'
+  | 'activate-side'
+  | 'deactivate-side'
+  | 'promote-common'
+  | 'remove';
+
+export type MatchMembershipReason =
+  | 'common-player-setup'
+  | 'mid-match-common-player'
+  | 'forced-bowler-replacement'
+  | 'injury'
+  | 'unavailable'
+  | 'manual';
+
+export type BowlerReplacementReason =
+  | 'common-player-switch'
+  | 'injury'
+  | 'manual';
+
+/**
+ * Append-only match-time membership/eligibility/classification event.
+ * Ordered strictly by `effectiveAfterDeliveryCount` ascending, then
+ * array append index ascending. `recordedAt` is never used for ordering.
+ */
+export interface MatchMembershipEvent {
+  id: string;
+  playerId: string;
+  /** Target side ID (sideA.id or sideB.id). Required for side-scoped actions; optional/omitted for match-level 'promote-common'. */
+  sideId?: string;
+  action: MatchMembershipAction;
+  /**
+   * Number of bowled delivery events (including wides and no-balls,
+   * excluding non-delivery match events) completed BEFORE this event
+   * takes effect.
+   * - 0 = effective before the 1st bowled delivery of the match.
+   * - k = effective after k bowled deliveries (before delivery k + 1).
+   */
+  effectiveAfterDeliveryCount: number;
+  reason?: MatchMembershipReason;
+  /** Audit timestamp only; never used for ordering or replay. */
+  recordedAt: number;
+}
+
 export interface DismissalRuleSet {
   bowled: boolean;
   /** Applies to both 'caught' and 'caught-and-bowled'. */
@@ -159,6 +205,12 @@ export interface DeliveryEvent {
   penaltyRuns?: number;
   /** Recipient of penaltyRuns: required when penaltyRuns > 0. */
   penaltyAwardedTo?: PenaltyRecipient;
+  /** Optional explicit batting-side attribution written on new deliveries (CP-1). */
+  battingSideId?: string;
+  /** Optional explicit bowling-side attribution written on new deliveries (CP-1). */
+  bowlingSideId?: string;
+  /** Optional structured reason when manualBowler replaces an unfinished-over bowler. */
+  bowlerReplacementReason?: BowlerReplacementReason;
 }
 
 export interface InningsStateMeta {
@@ -170,6 +222,8 @@ export interface InningsStateMeta {
   openingBowlerId: string;
   /** Optional custom end-of-innings status override (e.g. declared / abandoned). */
   declared?: boolean;
+  /** Optional frozen maximum-wickets limit captured at innings start (CP-1). */
+  maxWicketsAtStart?: number;
   target?: number;
   startedAt: number;
   endedAt?: number;
@@ -207,6 +261,12 @@ export interface Match {
     innings1?: { runs: number; wickets: number; overs: string; sideName: string; shortCode: string };
     innings2?: { runs: number; wickets: number; overs: string; sideName: string; shortCode: string };
   };
+  /** Optional explicit Common Player mode; absent or 'none' preserves strict legacy behavior (CP-1). */
+  commonPlayerMode?: CommonPlayerMode;
+  /** Initial pre-match Common Player IDs only (effective from delivery count 0); never append mid-match promotions here. */
+  commonPlayerIds?: string[];
+  /** Append-only match-time membership, availability, and mid-match promotion history. */
+  membershipHistory?: MatchMembershipEvent[];
   createdAt: number;
   updatedAt: number;
 }
