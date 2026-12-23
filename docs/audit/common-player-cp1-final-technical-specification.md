@@ -1,7 +1,7 @@
 # Common Player — CP-1 Final Technical Specification (Membership Model Correction)
 
-**Specification Timestamp:** `2026-12-24 02:24:56 IST` (`2026-12-23 20:54:56 UTC`)  
-**Status:** Final Clarification Pass Complete — **Read-Only Design Spec (CP-1 Coding NOT Started)**  
+**Specification Timestamp:** `2026-12-24 02:28:29 IST` (`2026-12-23 20:58:29 UTC`)  
+**Status:** Active-Role Protection Clarified — **Read-Only Design Spec (CP-1 Coding NOT Started)**  
 **Target Repository:** `https://github.com/palaniarul/Crease---Scorecard-`  
 **Canonical Spec Path:** `docs/audit/common-player-cp1-final-technical-specification.md` *(uncommitted, not pushed)*  
 **Prior Reports Preserved Untouched:**
@@ -110,8 +110,8 @@ All 5 actions are **necessary and orthogonal**:
 | Action | `sideId` | State Transition (on `sideId` only) | Valid Precondition | Duplicate / Contradictory Handling | Opposing Side Affected? |
 | --- | --- | --- | --- | --- | --- |
 | `add-side` | Required | `isMember = true`, `isEligible = true` | `isMember === false` on `sideId`; valid match side | If already `isMember === true`: emit warning `duplicate-add-side`, replay leaves state intact (no error crash) | **NO** — player stays member/eligible on the other side |
-| `remove` | Required | `isMember = false`, `isEligible = false` (future only) | `isMember === true` on `sideId` | If `isMember === false`: emit warning `remove-non-member`, no-op on replay | **NO** — preserves identity, history, and other side's membership |
-| `deactivate-side` | Required | `isEligible = false` (keeps `isMember = true`) | `isMember === true` and `isEligible === true` on `sideId` | If not a member → error `deactivate-non-member`; if already ineligible → warning `duplicate-deactivate-side` (no-op) | **NO** |
+| `remove` | Required | `isMember = false`, `isEligible = false` (future only) | `isMember === true` on `sideId`; must **not** interrupt an active batting/bowling/fielding role or unfinished-over commitment (see Section 7.1) | If `isMember === false`: emit warning `remove-non-member`, no-op on replay. If blocked by active role or unfinished over: rejected by CP-4 / CP-1 validation unless paired atomically with approved forced exception. | **NO** — preserves identity, history, and other side's membership |
+| `deactivate-side` | Required | `isEligible = false` (keeps `isMember = true`) | `isMember === true` and `isEligible === true` on `sideId`; must **not** interrupt an active batting/bowling/fielding role or unfinished-over commitment (see Section 7.1) | If not a member → error `deactivate-non-member`; if already ineligible → warning `duplicate-deactivate-side` (no-op). If blocked by active role or unfinished over: rejected unless paired atomically with approved forced exception. | **NO** |
 | `activate-side` | Required | `isEligible = true` | `isMember === true` and `isEligible === false` on `sideId` | If not a member → error `activate-non-member`; if already eligible → warning `duplicate-activate-side` (no-op) | **NO** — does **not** deactivate the other side |
 | `promote-common` | Optional / ignored | Adds `playerId` to `explicitCPSet` | Match has `commonPlayerMode === 'explicit'` | Duplicate `promote-common` → warning `duplicate-promote-common`, idempotent | **NO** — neither side's membership or eligibility changes |
 
@@ -238,6 +238,30 @@ const maxWickets =
   3. Replacement **requires explicit scorer selection** (`explicitlySelectedByScorer === true`) — otherwise rejected (`replacement-requires-explicit-selection`).
   4. Replacement bowler must pass active `bowlingSideId` eligibility, non-simultaneous batting check, previous-over restriction, and per-team quota.
 
+### 7.1 Protecting Active Roles During Membership Changes (D2 & D4)
+
+Rules governing `remove` and `deactivate-side` events during an ongoing match:
+
+1. **Active participation protection:** An ordinary `remove` or `deactivate-side` event **must not** interrupt a player's active batting appearance (`strikerId`, `nonStrikerId`) or active bowling/fielding participation.
+2. **Unfinished-over protection:** A player committed to bowling an unfinished over (`currentUnfinishedOverBowlerId`) **cannot** simply be removed or made ineligible (`deactivate-side`) for that bowling side.
+3. **Approved forced-exception path:** Only when an approved forced exception applies — (a) the Common Player is required as the **only remaining eligible batter**, or (b) the current bowler is **injured / unable to continue** — may the change proceed, and the scorer **must explicitly select an eligible replacement bowler** (passing active bowling-side eligibility, previous-over restriction, per-team quota, and non-simultaneous role checks).
+4. **Atomic validation & commit:** The membership-change event(s) and the required replacement-bowler arrangement **must be validated and committed atomically** inside a single transaction.
+5. **Over continuation:** The replacement bowler **completes the unfinished over**; the over is **never** restarted.
+6. **Immutable completed attribution:** All completed deliveries retain their **original bowler attribution** unconditionally.
+7. **Fail-closed rollback:** If validation or commit fails for any reason, the original membership, eligibility, and active-over state **must remain completely unchanged**.
+8. **Effective boundary:** Membership changes take effect strictly **before the next bowled delivery**, using the established `effectiveAfterDeliveryCount` semantics (including wides and no-balls; excluding non-delivery match events).
+
+#### Responsibility Split: CP-1 Pure Validation vs. CP-4 Dexie Transaction
+
+| Responsibility | Owned By | Notes |
+| --- | --- | --- |
+| Validate proposed eligibility transition against **explicitly supplied** active-role snapshot (`strikerId`, `nonStrikerId`, `currentUnfinishedOverBowlerId`, `remainingEligibleBatters`, etc.) | **CP-1** *(pure helper, if invoked with caller-supplied snapshot)* | Pure check only; CP-1 **cannot** observe live Dexie state, active UI overlays, or uncommitted concurrent writes and must never pretend to do so. |
+| Validate replacement bowler eligibility (`explicitlySelectedByScorer`, active on `bowlingSideId`, per-team quota, previous-over restriction, non-simultaneous batting) | **CP-1** (`validateCommonPlayerDeliveryEligibility`) | Pure check on explicit inputs passed by caller. |
+| Read authoritative current match state, active batting/bowling/fielding roles, unfinished-over state, and current bowled-delivery prefix count `k` inside `db.transaction('rw', [db.matches, db.deliveries], ...)` | **CP-4** | Single atomic read-validate-write boundary. |
+| Reject ordinary `remove`/`deactivate-side` on an active batter/bowler/fielder when no approved forced exception + explicit replacement is provided | **CP-4** | Prevents partial or mid-role interruption in live scoring. |
+| Atomically append the membership event(s) at `effectiveAfterDeliveryCount = k` together with the replacement-bowler transition (with rollback leaving original state untouched on any failure/throw) | **CP-4** | IndexedDB/Dexie transaction guarantees all-or-nothing durability. |
+| Preserve original `bowlerId` on completed deliveries and continue unfinished `overNumber` without restart | **CP-3 / CP-4** | Scoring engine + live scoring write path. |
+
 ---
 
 ## 8. Revised CP-1 Helper Signatures (`src/engine/commonPlayer.ts`)
@@ -275,7 +299,9 @@ const maxWickets =
     - Result codes include: `partial-explicit-sides`, `invalid-explicit-sides`, `batter-not-eligible-on-side`, `pending-batter-not-eligible-on-side`, `duplicate-crease-batter`, `bowler-not-eligible-on-side`, `fielder-not-eligible-on-side`, `simultaneous-bat-and-bowl`, `simultaneous-bat-and-field`, `bowler-committed-to-unfinished-over`, `sole-remaining-batter-requires-bowler-replacement`, `bowler-bowled-previous-over`, `bowler-team-quota-exceeded`, `replacement-requires-explicit-selection`.
     - Never pretends to compute unavailable runtime state.
 
-*Deferred out of CP-1:* Backup v4 schema validation (`CP-2`), `scoring.ts` wiring / `computeMatchResult` / `reconstructInningsDeliveries` / `PlayerTeamStats` (`CP-3`), setup & live scoring UI + Dexie atomic transactions (`CP-4`), edit/scorecard/profile UI (`CP-5`).
+*Note on active-role protection during membership changes:* CP-1 pure validation only evaluates **explicitly supplied** state snapshots; enforcing active-role protection, reading authoritative unfinished-over state, and atomically committing membership changes with any required forced bowler replacement (with full rollback on failure) belong strictly to the **CP-4 Dexie `rw` transaction** (Section 7.1).
+
+*Deferred out of CP-1:* Backup v4 schema validation (`CP-2`), `scoring.ts` wiring / `computeMatchResult` / `reconstructInningsDeliveries` / `PlayerTeamStats` (`CP-3`), setup & live scoring UI + Dexie atomic membership-change transactions (`CP-4`), edit/scorecard/profile UI (`CP-5`).
 
 ---
 
