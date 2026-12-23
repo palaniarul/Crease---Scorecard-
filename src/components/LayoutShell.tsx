@@ -48,9 +48,9 @@ export const LayoutShell: React.FC<LayoutShellProps> = ({
 
   return (
     <div className="min-h-dvh flex flex-col bg-[#F4F6F5] dark:bg-[#0B110E] text-[#111815] dark:text-[#F1F5F3]">
-      {/* Strict 3-zone Top Bar (h-12 mobile = 48px, h-14 desktop = 56px) */}
-      <header className="sticky top-0 z-30 h-12 md:h-14 border-b border-[#DFE4E1] dark:border-[#23302A] bg-[#FFFFFF]/90 dark:bg-[#131B17]/90 backdrop-blur-md">
-        <div className="max-w-7xl mx-auto h-full px-4 md:px-6 flex items-center justify-between gap-8">
+      {/* Strict 3-zone Top Bar (safe-area inset on outer header, h-12 mobile / h-14 desktop on inner container) */}
+      <header className="sticky top-0 z-30 pt-safe border-b border-[#DFE4E1] dark:border-[#23302A] bg-[#FFFFFF]/90 dark:bg-[#131B17]/90 backdrop-blur-md">
+        <div className="max-w-7xl mx-auto h-12 md:h-14 px-4 md:px-6 flex items-center justify-between gap-8">
           {/* Zone 1: Brand wordmark only */}
           <button
             type="button"

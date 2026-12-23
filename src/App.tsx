@@ -27,6 +27,8 @@ import { ScorecardView } from './components/ScorecardView';
 import { HistoryStatsView } from './components/HistoryStatsView';
 import { DataSettingsView } from './components/DataSettingsView';
 import { PlayerProfileModal } from './components/PlayerProfileModal';
+import { PWAUpdateBanner } from './components/PWAUpdateBanner';
+import { hasActiveMatches, requestPersistentStorageOnce } from './utils/pwa';
 
 const EMPTY_PLAYERS: Player[] = [];
 const EMPTY_TEAMS: Team[] = [];
@@ -112,6 +114,10 @@ function AppContent() {
   useEffect(() => subscribeStorageIssue(setStorageIssue), []);
 
   useEffect(() => {
+    void requestPersistentStorageOnce();
+  }, []);
+
+  useEffect(() => {
     const nextHash = formatRouteHash(activeView, activeMatchId);
     if (window.location.hash !== nextHash) {
       try {
@@ -188,6 +194,7 @@ function AppContent() {
   );
 
   const activeMatchDeliveries = activeMatchDeliveriesQuery ?? EMPTY_DELIVERIES;
+  const hasActiveMatch = useMemo(() => hasActiveMatches(matches), [matches]);
 
   const openLiveMatch = (matchId: string) => {
     setRoute({ view: 'live', matchId });
@@ -214,6 +221,8 @@ function AppContent() {
       onNewMatch={() => handleNavigate('new-match')}
       hideBottomNav={activeView === 'live' || activeView === 'new-match'}
     >
+      <PWAUpdateBanner hasActiveMatch={hasActiveMatch} />
+
       {storageIssue && (
         <div
           role="alert"

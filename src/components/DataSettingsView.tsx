@@ -27,6 +27,7 @@ import {
 import { loadSampleClubData } from '../db/seed';
 import { PWAInstallButton } from './PWAInstallButton';
 import { ConfirmModal } from './ConfirmModal';
+import { usePWAInstall } from '../hooks/usePWAInstall';
 
 interface DataSettingsViewProps {
   counts: { players: number; teams: number; matches: number; deliveries: number };
@@ -54,6 +55,7 @@ export const DataSettingsView: React.FC<DataSettingsViewProps> = ({
   theme,
   onToggleTheme,
 }) => {
+  const { isStandalone, isInstalled } = usePWAInstall();
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [statusMessage, setStatusMessage] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
   const [pendingRestore, setPendingRestore] = useState<{
@@ -316,15 +318,17 @@ export const DataSettingsView: React.FC<DataSettingsViewProps> = ({
           </button>
         </div>
 
-        <div className="p-5 flex items-center justify-between gap-4 flex-wrap">
-          <div>
-            <h2 className="text-sm font-semibold">Install Offline App</h2>
-            <p className="text-xs text-[#526059] dark:text-[#8FA098] mt-0.5">
-              Add Crease to your home screen for full offline scoring
-            </p>
+        {!isStandalone && !isInstalled && (
+          <div className="p-5 flex items-center justify-between gap-4 flex-wrap">
+            <div>
+              <h2 className="text-sm font-semibold">Install Offline App</h2>
+              <p className="text-xs text-[#526059] dark:text-[#8FA098] mt-0.5">
+                Add Crease to your home screen for full offline scoring
+              </p>
+            </div>
+            <PWAInstallButton />
           </div>
-          <PWAInstallButton />
-        </div>
+        )}
 
         {counts.players === 0 && (
           <div className="p-5 flex items-center justify-between gap-4 flex-wrap">
