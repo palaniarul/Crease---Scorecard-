@@ -61,7 +61,13 @@ export const PlayerProfileModal: React.FC<PlayerProfileModalProps> = ({
                   { label: 'Runs', val: stats.runs },
                   { label: 'Matches', val: stats.matches },
                   { label: 'Highest', val: `${stats.highestScore}${stats.highestScoreNotOut ? '*' : ''}` },
-                  { label: 'Average', val: stats.average.toFixed(1) },
+                  {
+                    label: 'Average',
+                    val:
+                      (stats.dismissals ?? stats.inningsBatted - stats.notOuts) > 0
+                        ? stats.average.toFixed(1)
+                        : '—',
+                  },
                   { label: 'Strike Rate', val: stats.strikeRate.toFixed(1) },
                   { label: '4s / 6s', val: `${stats.fours}/${stats.sixes}` },
                   { label: '30s / 50s', val: `${stats.thirties}/${stats.fifties}` },
@@ -90,9 +96,9 @@ export const PlayerProfileModal: React.FC<PlayerProfileModalProps> = ({
               <div className="grid grid-cols-3 gap-2.5">
                 {[
                   { label: 'Wickets', val: stats.wickets },
-                  { label: 'Overs', val: stats.oversBowled },
+                  { label: stats.hasMixedOversFormat ? 'Overs (eq.)' : 'Overs', val: stats.oversBowled },
                   { label: 'Best', val: stats.inningsBowled > 0 ? `${stats.bestWickets}-${stats.bestRuns}` : '—' },
-                  { label: 'Economy', val: stats.economy.toFixed(2) },
+                  { label: 'Economy', val: stats.legalBallsBowled > 0 ? stats.economy.toFixed(2) : '—' },
                   { label: 'Bowl Avg', val: stats.wickets > 0 ? stats.bowlingAverage.toFixed(1) : '—' },
                   { label: 'Maidens', val: stats.maidens },
                   { label: 'Catches', val: stats.catches },

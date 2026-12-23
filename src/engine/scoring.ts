@@ -1372,6 +1372,7 @@ export function computeAllPlayerCareerStats(
   }
 
   const statsMap = new Map<string, PlayerCareerStats>();
+  const bowlerBallsPerOverSet = new Map<string, Set<number>>();
   const ensure = (playerId: string): PlayerCareerStats => {
     let st = statsMap.get(playerId);
     if (!st) {
@@ -1382,6 +1383,7 @@ export function computeAllPlayerCareerStats(
         runs: 0,
         ballsFaced: 0,
         notOuts: 0,
+        dismissals: 0,
         highestScore: 0,
         highestScoreNotOut: false,
         average: 0,
@@ -1394,6 +1396,8 @@ export function computeAllPlayerCareerStats(
         ducks: 0,
         inningsBowled: 0,
         legalBallsBowled: 0,
+        equivalentOvers: 0,
+        hasMixedOversFormat: false,
         oversBowled: '0.0',
         maidens: 0,
         runsConceded: 0,
@@ -1415,19 +1419,51 @@ export function computeAllPlayerCareerStats(
   };
 
   for (const match of matches) {
+    if (match.status === 'abandoned') continue;
     const matchDeliveries = deliveriesByMatch.get(match.id) || [];
+    if (matchDeliveries.length === 0) continue;
+
+    const matchBpo =
+      Number.isFinite(match.config.ballsPerOver) && match.config.ballsPerOver >= 1
+        ? match.config.ballsPerOver
+        : 6;
+
     const seenPlayers = new Set<string>([...match.sideA.playerIds, ...match.sideB.playerIds]);
     for (const pid of seenPlayers) {
       ensure(pid).matches += 1;
     }
 
-    const inningsNumbers: (1 | 2)[] = match.inningsMeta[2] ? [1, 2] : [1];
-    for (const innNo of inningsNumbers) {
-      const meta = match.inningsMeta[innNo];
-      if (!meta) continue;
-      const { battingSide } = getMatchSidesForInnings(match, innNo);
-      const inn = computeInnings(meta, matchDeliveries, battingSide, match.config, playerNameMap);
+    const inn1Meta = match.inningsMeta[1];
+    const inn1Computed = inn1Meta
+      ? computeInnings(
+          inn1Meta,
+          matchDeliveries,
+          getMatchSidesForInnings(match, 1).battingSide,
+          match.config,
+          playerNameMap,
+          undefined,
+          getExternalFieldingPenaltyRuns(matchDeliveries, 1)
+        )
+      : undefined;
 
+    const inn2Meta = match.inningsMeta[2];
+    const inn2Computed = inn2Meta
+      ? computeInnings(
+          inn2Meta,
+          matchDeliveries,
+          getMatchSidesForInnings(match, 2).battingSide,
+          match.config,
+          playerNameMap,
+          inn1Computed ? inn1Computed.totalRuns + 1 : undefined,
+          getExternalFieldingPenaltyRuns(matchDeliveries, 2)
+        )
+      : undefined;
+
+    const computedInningsList = [inn1Computed, inn2Computed].filter(
+      (x): x is ComputedInnings => Boolean(x)
+    );
+
+    for (const inn of computedInningsList) {
       for (const b of inn.battingStats) {
         if (!b.didBat) continue;
         const st = ensure(b.playerId);
@@ -1455,6 +1491,14 @@ export function computeAllPlayerCareerStats(
         const st = ensure(bw.playerId);
         st.inningsBowled += 1;
         st.legalBallsBowled += bw.legalBalls;
+        st.equivalentOvers = (st.equivalentOvers ?? 0) + bw.legalBalls / matchBpo;
+        let bpoSet = bowlerBallsPerOverSet.get(bw.playerId);
+        if (!bpoSet) {
+          bpoSet = new Set<number>();
+          bowlerBallsPerOverSet.set(bw.playerId, bpoSet);
+        }
+        bpoSet.add(matchBpo);
+
         st.maidens += bw.maidens;
         st.runsConceded += bw.runsConceded;
         st.wickets += bw.wickets;
@@ -1462,8 +1506,9 @@ export function computeAllPlayerCareerStats(
         else if (bw.wickets >= 3) st.threeWicketHauls += 1;
 
         if (
+          st.inningsBowled === 1 ||
           bw.wickets > st.bestWickets ||
-          (bw.wickets === st.bestWickets && (st.bestWickets === 0 ? bw.runsConceded < st.bestRuns || st.inningsBowled === 1 : bw.runsConceded < st.bestRuns))
+          (bw.wickets === st.bestWickets && bw.runsConceded < st.bestRuns)
         ) {
           st.bestWickets = bw.wickets;
           st.bestRuns = bw.runsConceded;
@@ -1488,10 +1533,22 @@ export function computeAllPlayerCareerStats(
 
   for (const st of statsMap.values()) {
     const dismissals = st.inningsBatted - st.notOuts;
-    st.average = dismissals > 0 ? round2(st.runs / dismissals) : st.runs;
+    st.dismissals = dismissals;
+    st.average = dismissals > 0 ? round2(st.runs / dismissals) : 0;
     st.strikeRate = calculateStrikeRate(st.runs, st.ballsFaced);
-    st.oversBowled = formatOvers(st.legalBallsBowled, 6);
-    st.economy = calculateEconomy(st.runsConceded, st.legalBallsBowled, 6);
+
+    const bpoSet = bowlerBallsPerOverSet.get(st.playerId);
+    const eqOvers = st.equivalentOvers ?? 0;
+    if (bpoSet && bpoSet.size > 1) {
+      st.hasMixedOversFormat = true;
+      st.oversBowled = round2(eqOvers).toFixed(1);
+    } else {
+      const singleBpo = bpoSet && bpoSet.size === 1 ? Array.from(bpoSet)[0] : 6;
+      st.hasMixedOversFormat = false;
+      st.oversBowled = formatOvers(st.legalBallsBowled, singleBpo);
+    }
+
+    st.economy = eqOvers > 0 ? round2(st.runsConceded / eqOvers) : 0;
     st.bowlingAverage = st.wickets > 0 ? round2(st.runsConceded / st.wickets) : 0;
     st.bowlingStrikeRate = st.wickets > 0 ? round2(st.legalBallsBowled / st.wickets) : 0;
   }

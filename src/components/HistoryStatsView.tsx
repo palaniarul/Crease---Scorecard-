@@ -37,7 +37,13 @@ export const HistoryStatsView: React.FC<HistoryStatsViewProps> = ({
       .map((p) => ({ player: p, stats: careerStats.get(p.id) }))
       .filter((x): x is { player: Player; stats: PlayerCareerStats } => Boolean(x.stats && x.stats.inningsBatted > 0))
       .sort((a, b) => {
-        if (batSort === 'average') return b.stats.average - a.stats.average;
+        if (batSort === 'average') {
+          const hasA = (a.stats.dismissals ?? a.stats.inningsBatted - a.stats.notOuts) > 0;
+          const hasB = (b.stats.dismissals ?? b.stats.inningsBatted - b.stats.notOuts) > 0;
+          if (hasA !== hasB) return hasA ? -1 : 1;
+          if (!hasA && !hasB) return b.stats.runs - a.stats.runs;
+          return b.stats.average - a.stats.average || b.stats.runs - a.stats.runs;
+        }
         if (batSort === 'strikeRate') return b.stats.strikeRate - a.stats.strikeRate;
         return b.stats.runs - a.stats.runs;
       });
@@ -48,7 +54,13 @@ export const HistoryStatsView: React.FC<HistoryStatsViewProps> = ({
       .map((p) => ({ player: p, stats: careerStats.get(p.id) }))
       .filter((x): x is { player: Player; stats: PlayerCareerStats } => Boolean(x.stats && x.stats.inningsBowled > 0))
       .sort((a, b) => {
-        if (bowlSort === 'economy') return a.stats.economy - b.stats.economy;
+        if (bowlSort === 'economy') {
+          const hasA = a.stats.legalBallsBowled > 0;
+          const hasB = b.stats.legalBallsBowled > 0;
+          if (hasA !== hasB) return hasA ? -1 : 1;
+          if (!hasA && !hasB) return a.stats.runsConceded - b.stats.runsConceded;
+          return a.stats.economy - b.stats.economy || b.stats.legalBallsBowled - a.stats.legalBallsBowled;
+        }
         if (bowlSort === 'average') {
           const avA = a.stats.wickets > 0 ? a.stats.bowlingAverage : 9999;
           const avB = b.stats.wickets > 0 ? b.stats.bowlingAverage : 9999;
@@ -137,7 +149,12 @@ export const HistoryStatsView: React.FC<HistoryStatsViewProps> = ({
                     </div>
                   </div>
                   <div className="text-xs font-medium text-[#0E6B47] dark:text-[#22A06B] shrink-0">
-                    {m.result?.summary || (m.status === 'innings-break' ? 'Innings Break' : 'In Progress')}
+                    {m.result?.summary ||
+                      (m.status === 'abandoned'
+                        ? 'Abandoned'
+                        : m.status === 'innings-break'
+                        ? 'Innings Break'
+                        : 'In Progress')}
                   </div>
                 </button>
               ))}
@@ -191,7 +208,11 @@ export const HistoryStatsView: React.FC<HistoryStatsViewProps> = ({
                     <td className="text-right py-3 px-2.5 font-mono-num text-[#526059] dark:text-[#8FA098]">{stats.inningsBatted}</td>
                     <td className="text-right py-3 px-2.5 font-mono-num font-bold text-[#0E6B47] dark:text-[#22A06B]">{stats.runs}</td>
                     <td className="text-right py-3 px-2.5 font-mono-num">{stats.highestScore}{stats.highestScoreNotOut ? '*' : ''}</td>
-                    <td className="text-right py-3 px-2.5 font-mono-num">{stats.average.toFixed(1)}</td>
+                    <td className="text-right py-3 px-2.5 font-mono-num">
+                      {(stats.dismissals ?? stats.inningsBatted - stats.notOuts) > 0
+                        ? stats.average.toFixed(1)
+                        : '—'}
+                    </td>
                     <td className="text-right py-3 px-4 font-mono-num">{stats.strikeRate.toFixed(1)}</td>
                   </tr>
                 ))}
@@ -250,10 +271,14 @@ export const HistoryStatsView: React.FC<HistoryStatsViewProps> = ({
                   >
                     <td className="py-3 px-4 font-semibold min-w-[150px]">{player.name}</td>
                     <td className="text-right py-3 px-2.5 font-mono-num text-[#526059] dark:text-[#8FA098]">{stats.inningsBowled}</td>
-                    <td className="text-right py-3 px-2.5 font-mono-num text-[#526059] dark:text-[#8FA098]">{stats.oversBowled}</td>
+                    <td className="text-right py-3 px-2.5 font-mono-num text-[#526059] dark:text-[#8FA098] whitespace-nowrap">
+                      {stats.hasMixedOversFormat ? `${stats.oversBowled} eq.` : stats.oversBowled}
+                    </td>
                     <td className="text-right py-3 px-2.5 font-mono-num font-bold text-[#0E6B47] dark:text-[#22A06B]">{stats.wickets}</td>
                     <td className="text-right py-3 px-2.5 font-mono-num">{stats.bestWickets}-{stats.bestRuns}</td>
-                    <td className="text-right py-3 px-2.5 font-mono-num">{stats.economy.toFixed(2)}</td>
+                    <td className="text-right py-3 px-2.5 font-mono-num">
+                      {stats.legalBallsBowled > 0 ? stats.economy.toFixed(2) : '—'}
+                    </td>
                     <td className="text-right py-3 px-4 font-mono-num">{stats.wickets > 0 ? stats.bowlingAverage.toFixed(1) : '—'}</td>
                   </tr>
                 ))}

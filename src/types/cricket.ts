@@ -347,6 +347,7 @@ export interface PlayerCareerStats {
   runs: number;
   ballsFaced: number;
   notOuts: number;
+  dismissals?: number;
   highestScore: number;
   highestScoreNotOut: boolean;
   average: number;
@@ -360,6 +361,8 @@ export interface PlayerCareerStats {
   // Bowling
   inningsBowled: number;
   legalBallsBowled: number;
+  equivalentOvers?: number;
+  hasMixedOversFormat?: boolean;
   oversBowled: string;
   maidens: number;
   runsConceded: number;

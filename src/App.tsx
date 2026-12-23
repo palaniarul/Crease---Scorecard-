@@ -132,21 +132,41 @@ function AppContent() {
     return () => window.removeEventListener('hashchange', onHashChange);
   }, []);
 
+  const isMatchView = activeView === 'live' || activeView === 'scorecard';
+  const needsAllDeliveries = activeView === 'players' || activeView === 'stats';
+  const needsDeliveryCount = activeView === 'data';
+  const needsMatchDeliveries = isMatchView && Boolean(activeMatchId);
+
   const playersQuery = useLiveQuery(() => db.players.toArray(), []);
   const teamsQuery = useLiveQuery(() => db.teams.toArray(), []);
   const matchesQuery = useLiveQuery(() => db.matches.toArray(), []);
-  const deliveriesQuery = useLiveQuery(() => db.deliveries.toArray(), []);
+  const allDeliveriesQuery = useLiveQuery(
+    () => (needsAllDeliveries ? db.deliveries.toArray() : Promise.resolve(EMPTY_DELIVERIES)),
+    [needsAllDeliveries]
+  );
+  const deliveriesCountQuery = useLiveQuery(
+    () => (needsDeliveryCount ? db.deliveries.count() : Promise.resolve(0)),
+    [needsDeliveryCount]
+  );
+  const activeMatchDeliveriesQuery = useLiveQuery(
+    () =>
+      needsMatchDeliveries && activeMatchId
+        ? db.deliveries.where('matchId').equals(activeMatchId).toArray()
+        : Promise.resolve(EMPTY_DELIVERIES),
+    [needsMatchDeliveries, activeMatchId]
+  );
 
   const isLoadingData =
     playersQuery === undefined ||
     teamsQuery === undefined ||
     matchesQuery === undefined ||
-    deliveriesQuery === undefined;
+    (needsMatchDeliveries && activeMatchDeliveriesQuery === undefined);
 
   const players = playersQuery ?? EMPTY_PLAYERS;
   const teams = teamsQuery ?? EMPTY_TEAMS;
   const matches = matchesQuery ?? EMPTY_MATCHES;
-  const allDeliveries = deliveriesQuery ?? EMPTY_DELIVERIES;
+  const allDeliveries = allDeliveriesQuery ?? EMPTY_DELIVERIES;
+  const deliveriesCount = deliveriesCountQuery ?? 0;
 
   const playerNameMap = useMemo(() => {
     const rec: Record<string, string> = {};
@@ -155,8 +175,11 @@ function AppContent() {
   }, [players]);
 
   const careerStats = useMemo(
-    () => computeAllPlayerCareerStats(matches, allDeliveries, playerNameMap),
-    [matches, allDeliveries, playerNameMap]
+    () =>
+      needsAllDeliveries
+        ? computeAllPlayerCareerStats(matches, allDeliveries, playerNameMap)
+        : new Map(),
+    [needsAllDeliveries, matches, allDeliveries, playerNameMap]
   );
 
   const activeMatch = useMemo(
@@ -164,10 +187,7 @@ function AppContent() {
     [matches, activeMatchId]
   );
 
-  const activeMatchDeliveries = useMemo(
-    () => (activeMatchId ? allDeliveries.filter((d) => d.matchId === activeMatchId) : EMPTY_DELIVERIES),
-    [allDeliveries, activeMatchId]
-  );
+  const activeMatchDeliveries = activeMatchDeliveriesQuery ?? EMPTY_DELIVERIES;
 
   const openLiveMatch = (matchId: string) => {
     setRoute({ view: 'live', matchId });
@@ -186,8 +206,6 @@ function AppContent() {
     }));
     window.scrollTo({ top: 0, behavior: 'auto' });
   };
-
-  const isMatchView = activeView === 'live' || activeView === 'scorecard';
 
   return (
     <LayoutShell
@@ -316,7 +334,7 @@ function AppContent() {
             players: players.length,
             teams: teams.length,
             matches: matches.length,
-            deliveries: allDeliveries.length,
+            deliveries: deliveriesCount,
           }}
           theme={theme}
           onToggleTheme={toggleTheme}
