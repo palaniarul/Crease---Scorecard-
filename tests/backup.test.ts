@@ -5,12 +5,24 @@ import {
   buildRestorePlan,
   LATEST_BACKUP_SCHEMA_VERSION,
   MAX_BACKUP_FILE_BYTES,
+  SUPPORTED_BACKUP_SCHEMA_VERSIONS,
   validateAndNormalizeBackup,
   validateBackupFileSize,
   validateDeliveryReferences,
 } from '../src/utils/backup.ts';
+import { isCommonPlayerInMatch, resolveDeliverySides } from '../src/engine/commonPlayer.ts';
 import { computeInnings, getMatchSidesForInnings } from '../src/engine/scoring.ts';
-import type { BackupPayload, DeliveryEvent, Match, Player, Team } from '../src/types/cricket.ts';
+import type {
+  BackupPayload,
+  BowlerReplacementReason,
+  DeliveryEvent,
+  Match,
+  MatchMembershipAction,
+  MatchMembershipEvent,
+  MatchMembershipReason,
+  Player,
+  Team,
+} from '../src/types/cricket.ts';
 
 const NOW = 1_700_000_000_000;
 
@@ -122,28 +134,47 @@ function makeValidBackup(overrides: Partial<BackupPayload> = {}): BackupPayload 
   };
 }
 
-describe('B2.1 — Backup schema validation and v1/v2→v3 migration', () => {
-  it('accepts valid v3 backups without migration flag', () => {
+describe('B2.1 — Backup schema validation and v1/v2/v3→v4 migration', () => {
+  it('accepts valid v4 backups without migration flag', () => {
+    assert.deepEqual(SUPPORTED_BACKUP_SCHEMA_VERSIONS, [1, 2, 3, 4]);
+    assert.equal(LATEST_BACKUP_SCHEMA_VERSION, 4);
     const res = validateAndNormalizeBackup(makeValidBackup(), NOW);
     assert.equal(res.valid, true);
-    assert.equal(res.sourceSchemaVersion, 3);
+    assert.equal(res.sourceSchemaVersion, 4);
     assert.equal(res.migratedFrom, undefined);
-    assert.equal(res.payload?.schemaVersion, 3);
+    assert.equal(res.payload?.schemaVersion, 4);
   });
 
-  it('migrates v2 backups to v3 preserving timestamps and legacy noBallPenalty without injecting defaults', () => {
+  it('migrates v3 backups to v4 without injecting CP-1 defaults', () => {
+    const v3Raw = { ...makeValidBackup(), schemaVersion: 3 };
+    const res = validateAndNormalizeBackup(v3Raw, NOW);
+    assert.equal(res.valid, true);
+    assert.equal(res.sourceSchemaVersion, 3);
+    assert.equal(res.migratedFrom, 3);
+    assert.equal(res.payload?.schemaVersion, 4);
+    assert.equal(res.payload?.matches[0].commonPlayerMode, undefined);
+    assert.equal(res.payload?.matches[0].commonPlayerIds, undefined);
+    assert.equal(res.payload?.matches[0].membershipHistory, undefined);
+    assert.equal(res.payload?.matches[0].inningsMeta[1].maxWicketsAtStart, undefined);
+    assert.equal(res.payload?.deliveries[0].battingSideId, undefined);
+    assert.equal(res.payload?.deliveries[0].bowlingSideId, undefined);
+    assert.equal(res.payload?.deliveries[0].bowlerReplacementReason, undefined);
+  });
+
+  it('migrates v2 backups to v4 preserving timestamps and legacy noBallPenalty without injecting defaults', () => {
     const v2Raw = { ...makeValidBackup(), schemaVersion: 2 };
     const res = validateAndNormalizeBackup(v2Raw, NOW);
     assert.equal(res.valid, true);
     assert.equal(res.sourceSchemaVersion, 2);
     assert.equal(res.migratedFrom, 2);
-    assert.equal(res.payload?.schemaVersion, 3);
+    assert.equal(res.payload?.schemaVersion, 4);
     assert.equal(res.payload?.matches[0].config.noBallPenalty, 1);
     assert.equal(res.payload?.matches[0].config.allowByes, undefined);
+    assert.equal(res.payload?.matches[0].commonPlayerMode, undefined);
     assert.equal(res.payload?.deliveries[0].overthrowRuns, undefined);
   });
 
-  it('migrates v1 backups to v3 and backfills missing updatedAt from createdAt or now', () => {
+  it('migrates v1 backups to v4 and backfills missing updatedAt from createdAt or now', () => {
     const v1Player = { ...makePlayer('p1', 0, 5000) } as Record<string, unknown>;
     delete v1Player.updatedAt;
     const v1Team = { ...makeTeam('t1', ['p1'], 0, 0) } as Record<string, unknown>;
@@ -165,16 +196,17 @@ describe('B2.1 — Backup schema validation and v1/v2→v3 migration', () => {
     assert.equal(res.valid, true);
     assert.equal(res.sourceSchemaVersion, 1);
     assert.equal(res.migratedFrom, 1);
-    assert.equal(res.payload?.schemaVersion, 3);
+    assert.equal(res.payload?.schemaVersion, 4);
     assert.equal(res.payload?.players[0].updatedAt, 5000);
     assert.equal(res.payload?.teams[0].updatedAt, NOW);
     assert.equal(res.payload?.matches[0].updatedAt, 7000);
     assert.equal(res.payload?.matches[0].config.noBallPenalty, 1);
     assert.equal(res.payload?.matches[0].config.allowOverthrows, undefined);
+    assert.equal(res.payload?.matches[0].commonPlayerMode, undefined);
   });
 
   it('rejects missing, non-integer, zero, negative, and future schema versions', () => {
-    for (const badVersion of [undefined, null, '3', 2.5, Number.NaN, Number.POSITIVE_INFINITY, 0, -1, 4, 99]) {
+    for (const badVersion of [undefined, null, '4', 3.5, Number.NaN, Number.POSITIVE_INFINITY, 0, -1, 5, 99]) {
       const raw = { ...makeValidBackup(), schemaVersion: badVersion };
       const res = validateAndNormalizeBackup(raw, NOW);
       assert.equal(res.valid, false, `Expected schemaVersion=${String(badVersion)} to fail`);
@@ -786,5 +818,379 @@ describe('B2.4, B3.1, B3.2 — Conflict policies, atomic delivery streams, and s
     );
     assert.equal(inn1.totalRuns, 6);
     assert.equal(inn1.oversDisplay, '0.2');
+  });
+});
+
+describe('CP-2 — Backup Schema v4 Common Player preservation, compatibility & round-trip matrix', () => {
+  const ALL_ACTIONS: MatchMembershipAction[] = [
+    'add-side',
+    'activate-side',
+    'deactivate-side',
+    'promote-common',
+    'remove',
+  ];
+  const ALL_MEMBERSHIP_REASONS: MatchMembershipReason[] = [
+    'common-player-setup',
+    'mid-match-common-player',
+    'forced-bowler-replacement',
+    'sole-remaining-batter',
+    'injury',
+    'unable-to-continue',
+    'unavailable',
+    'manual',
+  ];
+  const ALL_REPLACEMENT_REASONS: BowlerReplacementReason[] = [
+    'common-player-switch',
+    'sole-remaining-batter',
+    'injury',
+    'unable-to-continue',
+    'manual',
+  ];
+
+  function makeCpMatch(overrides: Partial<Match> = {}): Match {
+    const base = makeMatch('m_cp', 4000, 1000);
+    return {
+      ...base,
+      commonPlayerMode: 'explicit',
+      commonPlayerIds: ['p1'],
+      inningsMeta: {
+        1: { ...base.inningsMeta[1], maxWicketsAtStart: 5 },
+        2: {
+          inningsNumber: 2,
+          battingSideId: 't2',
+          bowlingSideId: 't1',
+          openerStrikerId: 'p3',
+          openerNonStrikerId: 'p4',
+          openingBowlerId: 'p1',
+          maxWicketsAtStart: 4,
+          target: 12,
+          startedAt: 2500,
+        },
+      },
+      membershipHistory: [
+        {
+          id: 'ev-1',
+          playerId: 'p1',
+          sideId: 't2',
+          action: 'add-side',
+          effectiveAfterDeliveryCount: 0,
+          reason: 'common-player-setup',
+          recordedAt: 9000,
+        },
+        {
+          id: 'ev-2',
+          playerId: 'p2',
+          action: 'promote-common',
+          effectiveAfterDeliveryCount: 4,
+          reason: 'mid-match-common-player',
+          recordedAt: 8000, // intentionally older than ev-3; order MUST follow array append index
+        },
+        {
+          id: 'ev-3',
+          playerId: 'p2',
+          sideId: 't2',
+          action: 'add-side',
+          effectiveAfterDeliveryCount: 4,
+          reason: 'mid-match-common-player',
+          recordedAt: 3000,
+        },
+        {
+          id: 'ev-4',
+          playerId: 'p3',
+          sideId: 't2',
+          action: 'deactivate-side',
+          effectiveAfterDeliveryCount: 4,
+          reason: 'forced-bowler-replacement',
+          bowlerReplacementReason: 'unable-to-continue',
+          recordedAt: 1000,
+        },
+      ],
+      ...overrides,
+    };
+  }
+
+  function makeCpDeliveries(): DeliveryEvent[] {
+    return [
+      {
+        ...makeDelivery('dc1', 'm_cp', 1, 4, 1500),
+        battingSideId: 't1',
+        bowlingSideId: 't2',
+      },
+      {
+        ...makeDelivery('dc2', 'm_cp', 2, 1, 1600),
+        battingSideId: 't1',
+        bowlingSideId: 't2',
+        manualBowler: true,
+        bowlerReplacementReason: 'unable-to-continue',
+        isFreeHit: true, // derived flag MUST still be stripped
+      },
+      {
+        ...makeDelivery('dc3', 'm_cp', 3, 2, 2600),
+        inningsNumber: 2,
+        strikerId: 'p3',
+        nonStrikerId: 'p4',
+        bowlerId: 'p1',
+        battingSideId: 't2',
+        bowlingSideId: 't1',
+        manualBowler: true,
+        bowlerReplacementReason: 'injury',
+      },
+    ];
+  }
+
+  it('round-trips v4 CP-1 fields losslessly and validates idempotently (scenarios 1, 2, 3, 5, 6)', () => {
+    const cpMatch = makeCpMatch({
+      summary: {
+        innings1: { runs: 99, wickets: 9, overs: '9.9', sideName: 'Stale', shortCode: 'STL' },
+      },
+    });
+    const cpDeliveries = makeCpDeliveries();
+    const rawExport = makeValidBackup({
+      players: [], // intentionally omits CP player IDs (no unnecessary players-table FK check)
+      teams: [],
+      matches: [cpMatch],
+      deliveries: cpDeliveries,
+    });
+
+    const first = validateAndNormalizeBackup(JSON.parse(JSON.stringify(rawExport)), NOW);
+    assert.equal(first.valid, true);
+    assert.equal(first.sourceSchemaVersion, 4);
+    assert.equal(first.migratedFrom, undefined);
+    assert.equal(first.payload?.schemaVersion, 4);
+
+    const restoredMatch = first.payload!.matches[0];
+    assert.equal(restoredMatch.summary, undefined); // derived summary stripped for recomputation
+    assert.equal(restoredMatch.commonPlayerMode, 'explicit');
+    assert.deepEqual(restoredMatch.commonPlayerIds, ['p1']);
+    assert.equal(restoredMatch.inningsMeta[1].maxWicketsAtStart, 5);
+    assert.equal(restoredMatch.inningsMeta[2]?.maxWicketsAtStart, 4);
+    // Exact append order preserved despite out-of-order recordedAt timestamps.
+    assert.deepEqual(
+      restoredMatch.membershipHistory?.map((e) => e.id),
+      ['ev-1', 'ev-2', 'ev-3', 'ev-4']
+    );
+    assert.deepEqual(restoredMatch.membershipHistory, cpMatch.membershipHistory);
+
+    const restoredDeliveries = first.payload!.deliveries;
+    assert.equal('isFreeHit' in (restoredDeliveries[1] as unknown as Record<string, unknown>), false);
+    assert.equal(restoredDeliveries[0].battingSideId, 't1');
+    assert.equal(restoredDeliveries[0].bowlingSideId, 't2');
+    assert.equal(restoredDeliveries[1].bowlerReplacementReason, 'unable-to-continue');
+    assert.equal(restoredDeliveries[2].battingSideId, 't2');
+    assert.equal(restoredDeliveries[2].bowlingSideId, 't1');
+    assert.equal(restoredDeliveries[2].bowlerReplacementReason, 'injury');
+    for (const d of restoredDeliveries) {
+      const check = resolveDeliverySides(restoredMatch, d);
+      assert.equal(check.valid, true);
+      if (check.valid) assert.equal(check.source, 'explicit');
+    }
+
+    // Re-export -> re-import is strictly idempotent.
+    const second = validateAndNormalizeBackup(JSON.parse(JSON.stringify(first.payload)), NOW);
+    assert.equal(second.valid, true);
+    assert.deepEqual(second.payload, first.payload);
+
+    // Replace restore plan preserves CP-1 fields intact.
+    const plan = buildRestorePlan(first.payload!, { players: [], teams: [], matches: [], deliveries: [] }, 'replace');
+    assert.equal(plan.valid, true);
+    assert.deepEqual(plan.matchesToPut[0].membershipHistory, cpMatch.membershipHistory);
+    assert.deepEqual(plan.deliveriesToPut, restoredDeliveries);
+  });
+
+  it('preserves every valid action, membership reason, and replacement reason union value (scenario 4)', () => {
+    const history: MatchMembershipEvent[] = [];
+    for (let i = 0; i < ALL_MEMBERSHIP_REASONS.length; i++) {
+      const action = ALL_ACTIONS[i % ALL_ACTIONS.length];
+      history.push({
+        id: `ev-reason-${i}`,
+        playerId: 'p1',
+        ...(action === 'promote-common' ? {} : { sideId: 't2' }),
+        action,
+        effectiveAfterDeliveryCount: i,
+        reason: ALL_MEMBERSHIP_REASONS[i],
+        bowlerReplacementReason: ALL_REPLACEMENT_REASONS[i % ALL_REPLACEMENT_REASONS.length],
+        recordedAt: 1000 + i,
+      });
+    }
+
+    const deliveries = ALL_REPLACEMENT_REASONS.map((reason, i) => ({
+      ...makeDelivery(`dr-${i}`, 'm_cp', i + 1, 0, 2000 + i),
+      battingSideId: 't1',
+      bowlingSideId: 't2',
+      manualBowler: true,
+      bowlerReplacementReason: reason,
+    }));
+
+    const res = validateAndNormalizeBackup(
+      makeValidBackup({
+        matches: [makeCpMatch({ membershipHistory: history })],
+        deliveries,
+      }),
+      NOW
+    );
+    assert.equal(res.valid, true);
+    assert.deepEqual(res.payload?.matches[0].membershipHistory, history);
+    assert.deepEqual(
+      res.payload?.deliveries.map((d) => d.bowlerReplacementReason),
+      ALL_REPLACEMENT_REASONS
+    );
+  });
+
+  it('keeps non-CP v4 backups free of CP-1 keys and leaves legacy overlapping rosters unclassified (scenarios 8, 10)', () => {
+    const plain = validateAndNormalizeBackup(makeValidBackup(), NOW);
+    assert.equal(plain.valid, true);
+    const plainMatch = plain.payload!.matches[0] as unknown as Record<string, unknown>;
+    assert.equal('commonPlayerMode' in plainMatch, false);
+    assert.equal('commonPlayerIds' in plainMatch, false);
+    assert.equal('membershipHistory' in plainMatch, false);
+
+    const overlapMatch = makeMatch('m_overlap', 3000, 1000, {
+      sideA: { id: 't1', name: 'Team A', shortCode: 'TMA', accentColor: '#0E6B47', playerIds: ['p1', 'p2'] },
+      sideB: { id: 't2', name: 'Team B', shortCode: 'TMB', accentColor: '#1D4ED8', playerIds: ['p1', 'p3', 'p4'] },
+    });
+    const overlapRes = validateAndNormalizeBackup(
+      makeValidBackup({ matches: [overlapMatch], deliveries: [makeDelivery('d_ov', 'm_overlap', 1, 1)] }),
+      NOW
+    );
+    assert.equal(overlapRes.valid, true);
+    const m = overlapRes.payload!.matches[0];
+    assert.equal(m.commonPlayerMode, undefined);
+    assert.equal(m.commonPlayerIds, undefined);
+    assert.equal(m.membershipHistory, undefined);
+    assert.equal(isCommonPlayerInMatch(m, 'p1', 0), false);
+
+    // Structurally valid CP-1 fields on absent/'none' mode remain preserved without activating CP status.
+    for (const mode of [undefined, 'none'] as const) {
+      const inert = makeCpMatch({ commonPlayerMode: mode });
+      const inertRes = validateAndNormalizeBackup(
+        makeValidBackup({ matches: [inert], deliveries: makeCpDeliveries() }),
+        NOW
+      );
+      assert.equal(inertRes.valid, true);
+      assert.equal(inertRes.payload!.matches[0].commonPlayerMode, mode);
+      assert.deepEqual(inertRes.payload!.matches[0].commonPlayerIds, ['p1']);
+      assert.equal(isCommonPlayerInMatch(inertRes.payload!.matches[0], 'p1', 10), false);
+    }
+  });
+
+  it('rejects malformed CP-1 fields across v1, v2, v3, and v4 backups instead of stripping them (scenarios 7, 9)', () => {
+    const baseMatch = makeCpMatch();
+    const invalidMatches: unknown[] = [
+      { ...baseMatch, commonPlayerMode: 'auto' },
+      { ...baseMatch, commonPlayerIds: 'p1' },
+      { ...baseMatch, commonPlayerIds: ['p1', '   '] },
+      { ...baseMatch, commonPlayerIds: ['p1', 123] },
+      { ...baseMatch, commonPlayerIds: ['p1', 'p1'] }, // duplicate rejected
+      { ...baseMatch, membershipHistory: 'bad' },
+      { ...baseMatch, membershipHistory: [null] },
+      { ...baseMatch, membershipHistory: [{ ...baseMatch.membershipHistory![0], id: '' }] },
+      { ...baseMatch, membershipHistory: [{ ...baseMatch.membershipHistory![0], playerId: ' ' }] },
+      {
+        ...baseMatch,
+        membershipHistory: [
+          baseMatch.membershipHistory![0],
+          { ...baseMatch.membershipHistory![0] }, // duplicate event id
+        ],
+      },
+      { ...baseMatch, membershipHistory: [{ ...baseMatch.membershipHistory![0], action: 'swap' }] },
+      { ...baseMatch, membershipHistory: [{ ...baseMatch.membershipHistory![0], effectiveAfterDeliveryCount: -1 }] },
+      { ...baseMatch, membershipHistory: [{ ...baseMatch.membershipHistory![0], effectiveAfterDeliveryCount: 1.5 }] },
+      { ...baseMatch, membershipHistory: [{ ...baseMatch.membershipHistory![0], effectiveAfterDeliveryCount: Number.NaN }] },
+      { ...baseMatch, membershipHistory: [{ ...baseMatch.membershipHistory![0], recordedAt: -5 }] },
+      { ...baseMatch, membershipHistory: [{ id: 'ev-no-side', playerId: 'p1', action: 'add-side', effectiveAfterDeliveryCount: 0, recordedAt: 1000 }] },
+      { ...baseMatch, membershipHistory: [{ id: 'ev-bad-side', playerId: 'p1', sideId: 'ghost', action: 'remove', effectiveAfterDeliveryCount: 0, recordedAt: 1000 }] },
+      { ...baseMatch, membershipHistory: [{ id: 'ev-promo-empty', playerId: 'p1', sideId: '', action: 'promote-common', effectiveAfterDeliveryCount: 0, recordedAt: 1000 }] },
+      { ...baseMatch, membershipHistory: [{ id: 'ev-promo-ghost', playerId: 'p1', sideId: 'ghost', action: 'promote-common', effectiveAfterDeliveryCount: 0, recordedAt: 1000 }] },
+      { ...baseMatch, membershipHistory: [{ ...baseMatch.membershipHistory![0], reason: 'bogus-reason' }] },
+      { ...baseMatch, membershipHistory: [{ ...baseMatch.membershipHistory![0], bowlerReplacementReason: 'bogus-rep' }] },
+      { ...baseMatch, inningsMeta: { ...baseMatch.inningsMeta, 1: { ...baseMatch.inningsMeta[1], maxWicketsAtStart: 0 } } },
+      { ...baseMatch, inningsMeta: { ...baseMatch.inningsMeta, 1: { ...baseMatch.inningsMeta[1], maxWicketsAtStart: -1 } } },
+      { ...baseMatch, inningsMeta: { ...baseMatch.inningsMeta, 1: { ...baseMatch.inningsMeta[1], maxWicketsAtStart: 2.5 } } },
+      { ...baseMatch, inningsMeta: { ...baseMatch.inningsMeta, 1: { ...baseMatch.inningsMeta[1], maxWicketsAtStart: Number.NaN } } },
+      { ...baseMatch, inningsMeta: { ...baseMatch.inningsMeta, 1: { ...baseMatch.inningsMeta[1], maxWicketsAtStart: 7 } } }, // > playersPerSide (6)
+    ];
+
+    for (const badMatch of invalidMatches) {
+      const res = validateAndNormalizeBackup(
+        makeValidBackup({ matches: [badMatch as Match], deliveries: [] }),
+        NOW
+      );
+      assert.equal(res.valid, false, `Expected invalid match CP-1 payload to fail: ${JSON.stringify(badMatch)}`);
+    }
+
+    // Strict validation applies even inside v1/v2/v3 payloads.
+    for (const schemaVersion of [1, 2, 3] as const) {
+      const smuggled = {
+        ...makeValidBackup({
+          matches: [{ ...baseMatch, commonPlayerIds: ['p1', 'p1'] }],
+          deliveries: [],
+        }),
+        schemaVersion,
+      };
+      assert.equal(validateAndNormalizeBackup(smuggled, NOW).valid, false);
+    }
+
+    // Malformed delivery CP-1 fields rejected (including null, empty, whitespace, partial, identical, unknown).
+    const invalidDeliveries: unknown[] = [
+      { ...makeDelivery('dx', 'm_cp', 1), battingSideId: null, bowlingSideId: null },
+      { ...makeDelivery('dx', 'm_cp', 1), battingSideId: null, bowlingSideId: 't2' },
+      { ...makeDelivery('dx', 'm_cp', 1), battingSideId: '', bowlingSideId: '' },
+      { ...makeDelivery('dx', 'm_cp', 1), battingSideId: '', bowlingSideId: undefined },
+      { ...makeDelivery('dx', 'm_cp', 1), battingSideId: undefined, bowlingSideId: '' },
+      { ...makeDelivery('dx', 'm_cp', 1), battingSideId: '', bowlingSideId: 't2' },
+      { ...makeDelivery('dx', 'm_cp', 1), battingSideId: '   ', bowlingSideId: 't2' },
+      { ...makeDelivery('dx', 'm_cp', 1), battingSideId: 't1' }, // partial
+      { ...makeDelivery('dx', 'm_cp', 1), bowlingSideId: 't2' }, // partial
+      { ...makeDelivery('dx', 'm_cp', 1), battingSideId: 't1', bowlingSideId: 't1' }, // identical
+      { ...makeDelivery('dx', 'm_cp', 1), battingSideId: 't1', bowlingSideId: 'ghost' }, // unknown in-payload
+      { ...makeDelivery('dx', 'm_cp', 1), bowlerReplacementReason: 'unknown-cause' },
+    ];
+    for (const badDelivery of invalidDeliveries) {
+      const res = validateAndNormalizeBackup(
+        makeValidBackup({ matches: [baseMatch], deliveries: [badDelivery as DeliveryEvent] }),
+        NOW
+      );
+      assert.equal(res.valid, false, `Expected invalid delivery CP-1 payload to fail: ${JSON.stringify(badDelivery)}`);
+    }
+  });
+
+  it('validates explicit delivery-side attribution against local-only matches during merge planning (scenario 5)', () => {
+    const localMatch = makeMatch('local_cp', 5000, 1000);
+    const local = {
+      players: [],
+      teams: [],
+      matches: [localMatch],
+      deliveries: [
+        { ...makeDelivery('ld1', 'local_cp', 1, 1, 1000), battingSideId: 't1', bowlingSideId: 't2' },
+      ],
+    };
+
+    const validAppend = makeValidBackup({
+      players: [],
+      teams: [],
+      matches: [],
+      deliveries: [
+        { ...makeDelivery('ld2', 'local_cp', 2, 4, 2000), battingSideId: 't1', bowlingSideId: 't2' },
+      ],
+    });
+    const okPlan = buildRestorePlan(validAppend, local, 'merge', 'newest');
+    assert.equal(okPlan.valid, true);
+    assert.deepEqual(okPlan.deliveriesToPut.map((d) => d.id), ['ld2']);
+
+    const badSideAppend = makeValidBackup({
+      players: [],
+      teams: [],
+      matches: [],
+      deliveries: [
+        { ...makeDelivery('ld_bad', 'local_cp', 2, 4, 2000), battingSideId: 't1', bowlingSideId: 'ghost' },
+      ],
+    });
+    // Must hard-fail even under 'skip' policy.
+    for (const policy of ['skip', 'newest', 'overwrite'] as const) {
+      const badPlan = buildRestorePlan(badSideAppend, local, 'merge', policy);
+      assert.equal(badPlan.valid, false);
+      assert.match(badPlan.error ?? '', /local_cp/);
+      assert.deepEqual(badPlan.deliveriesToPut, []);
+    }
   });
 });

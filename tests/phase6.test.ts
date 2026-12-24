@@ -259,10 +259,10 @@ describe('Phase 6 — B7.4 safe-area header layout & schema safeguards', () => {
     assert.match(layoutSource, /<div[^>]*\bh-12 md:h-14\b/);
   });
 
-  it('preserves IndexedDB v2 (Dexie v2) and backup JSON schema v3', () => {
+  it('preserves IndexedDB v2 (Dexie v2) and backup JSON schema v4', () => {
     const dbSource = fs.readFileSync(path.resolve('src/db/database.ts'), 'utf8');
     const backupSource = fs.readFileSync(path.resolve('src/utils/backup.ts'), 'utf8');
     assert.match(dbSource, /this\.version\(2\)\s*\.stores\(/);
-    assert.match(backupSource, /LATEST_BACKUP_SCHEMA_VERSION\s*=\s*3;/);
+    assert.match(backupSource, /LATEST_BACKUP_SCHEMA_VERSION\s*=\s*4;/);
   });
 });
