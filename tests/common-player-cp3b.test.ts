@@ -8,7 +8,11 @@ import type {
   MatchMembershipEvent,
   MatchSide,
 } from '../src/types/cricket';
-import { reconstructInningsDeliveries } from '../src/engine/scoring';
+import {
+  computeAllPlayerCareerStats,
+  computeAllPlayerCareerStatsWithDiagnostics,
+  reconstructInningsDeliveries,
+} from '../src/engine/scoring';
 
 function makeConfig(overrides: Partial<MatchConfig> = {}): MatchConfig {
   return {
@@ -812,3 +816,303 @@ describe('CP-3B-1 — Corrupt baseline handling & legacy parity', () => {
     assert.ok(!res.issues.some((i) => i.code === 'bowler-team-quota-exceeded'));
   });
 });
+
+describe('CP-3B-2 — Team-wise career statistics, participation & invalid-match diagnostics', () => {
+  it('1. preserves unified totals, delegates computeAllPlayerCareerStats, and splits dual-member CP stats accurately across represented sides', () => {
+    const config = makeConfig({ oversPerInnings: 2, ballsPerOver: 2, maxOversPerBowler: 1 });
+    const match = makeCpMatch({
+      id: 'm-cp3b2-dual',
+      title: 'Dual Member Cup',
+      config,
+      inningsMeta: {
+        1: makeMeta(1, 'sideA', 'sideB', 'cp1', 'a2', 'b1'),
+        2: makeMeta(2, 'sideB', 'sideA', 'cp1', 'b2', 'a1'),
+      },
+    });
+    const deliveries: DeliveryEvent[] = [
+      // Inn 1: cp1 bats for sideA (4 + 2 = 6 runs, 2 balls, not out), b1 bowls (1 catch by cp1? no, sideB fields!)
+      makeBall(1, { matchId: match.id, inningsNumber: 1, battingSideId: 'sideA', bowlingSideId: 'sideB', strikerId: 'cp1', nonStrikerId: 'a2', bowlerId: 'b1', batRuns: 4 }),
+      makeBall(2, {
+        matchId: match.id,
+        inningsNumber: 1,
+        battingSideId: 'sideA',
+        bowlingSideId: 'sideB',
+        strikerId: 'cp1',
+        nonStrikerId: 'a2',
+        bowlerId: 'b1',
+        batRuns: 0,
+        wicket: { dismissalType: 'caught', dismissedPlayerId: 'cp1', fielderId: 'b2', nextBatterId: 'a3' },
+      }),
+      makeBall(3, { matchId: match.id, inningsNumber: 1, battingSideId: 'sideA', bowlingSideId: 'sideB', strikerId: 'a3', nonStrikerId: 'a2', bowlerId: 'b2', batRuns: 1 }),
+      makeBall(4, { matchId: match.id, inningsNumber: 1, battingSideId: 'sideA', bowlingSideId: 'sideB', strikerId: 'a2', nonStrikerId: 'a3', bowlerId: 'b2', batRuns: 0 }),
+      // Inn 2: cp1 bats for sideB (6 runs, 1 ball, not out) & a1 bowls for sideA; in over 2, cp1 bowls? No, cp1 is batting -> valid separate batting appearances
+      makeBall(5, { matchId: match.id, inningsNumber: 2, battingSideId: 'sideB', bowlingSideId: 'sideA', strikerId: 'cp1', nonStrikerId: 'b2', bowlerId: 'a1', batRuns: 6 }),
+      makeBall(6, {
+        matchId: match.id,
+        inningsNumber: 2,
+        battingSideId: 'sideB',
+        bowlingSideId: 'sideA',
+        strikerId: 'cp1',
+        nonStrikerId: 'b2',
+        bowlerId: 'a1',
+        batRuns: 0,
+        wicket: { dismissalType: 'caught', dismissedPlayerId: 'cp1', fielderId: 'a2' },
+      }),
+    ];
+
+    const diag = computeAllPlayerCareerStatsWithDiagnostics([match], deliveries);
+    const legacyCall = computeAllPlayerCareerStats([match], deliveries);
+
+    assert.equal(diag.excludedMatches.length, 0);
+    assert.deepEqual(legacyCall, diag.stats, 'computeAllPlayerCareerStats must delegate to diagnostics helper');
+
+    // Unified totals for cp1: 1 match, 2 innings batted, 10 runs, 4 balls
+    const cpUnified = diag.stats.get('cp1')!;
+    assert.equal(cpUnified.matches, 1);
+    assert.equal(cpUnified.inningsBatted, 2);
+    assert.equal(cpUnified.runs, 10);
+    assert.equal(cpUnified.ballsFaced, 4);
+    assert.equal(cpUnified.fours, 1);
+    assert.equal(cpUnified.sixes, 1);
+    assert.equal(cpUnified.highestScore, 6);
+
+    // Team-wise breakdown for cp1
+    const cpTeams = diag.teamStats.get('cp1')!;
+    const cpA = cpTeams.get('sideA')!;
+    const cpB = cpTeams.get('sideB')!;
+    assert.equal(cpA.sideId, 'sideA');
+    assert.equal(cpA.sideName, 'Alpha');
+    assert.equal(cpA.matches, 1);
+    assert.equal(cpA.inningsBatted, 1);
+    assert.equal(cpA.runs, 4);
+    assert.equal(cpA.fours, 1);
+
+    assert.equal(cpB.sideId, 'sideB');
+    assert.equal(cpB.sideName, 'Beta');
+    assert.equal(cpB.matches, 1);
+    assert.equal(cpB.inningsBatted, 1);
+    assert.equal(cpB.runs, 6);
+    assert.equal(cpB.sixes, 1);
+
+    // Unified fielding catches for b2 (sideB) and a2 (sideA)
+    assert.equal(diag.teamStats.get('b2')!.get('sideB')!.catches, 1);
+    assert.equal(diag.teamStats.get('a2')!.get('sideA')!.catches, 1);
+    assert.equal(diag.stats.get('b1')!.wickets, 1);
+    assert.equal(diag.teamStats.get('b1')!.get('sideB')!.wickets, 1);
+  });
+
+  it('2. attributes bowling and fielding separately per side across innings and keys casual matches by MatchSide.id', () => {
+    const config = makeConfig({ mode: 'casual', oversPerInnings: 2, ballsPerOver: 2, maxOversPerBowler: 1 });
+    const casualA = makeSide('casual-alpha-01', 'Red XI', 'RED', ['p1', 'p2', 'cp1']);
+    const casualB = makeSide('casual-beta-02', 'Blue XI', 'BLU', ['q1', 'q2', 'cp1']);
+    const match = makeMatch({
+      id: 'm-cp3b2-casual',
+      title: 'Street Casual',
+      mode: 'casual',
+      config,
+      sideA: casualA,
+      sideB: casualB,
+      commonPlayerMode: 'explicit',
+      commonPlayerIds: ['cp1'],
+      inningsMeta: {
+        1: makeMeta(1, casualA.id, casualB.id, 'p1', 'p2', 'cp1'),
+        2: makeMeta(2, casualB.id, casualA.id, 'q1', 'q2', 'cp1'),
+      },
+    });
+    const deliveries: DeliveryEvent[] = [
+      makeBall(1, { matchId: match.id, inningsNumber: 1, battingSideId: casualA.id, bowlingSideId: casualB.id, strikerId: 'p1', nonStrikerId: 'p2', bowlerId: 'cp1', batRuns: 1 }),
+      makeBall(2, {
+        matchId: match.id,
+        inningsNumber: 1,
+        battingSideId: casualA.id,
+        bowlingSideId: casualB.id,
+        strikerId: 'p2',
+        nonStrikerId: 'p1',
+        bowlerId: 'cp1',
+        batRuns: 0,
+        wicket: { dismissalType: 'caught-and-bowled', dismissedPlayerId: 'p2' },
+      }),
+      makeBall(3, { matchId: match.id, inningsNumber: 2, battingSideId: casualB.id, bowlingSideId: casualA.id, strikerId: 'q1', nonStrikerId: 'q2', bowlerId: 'cp1', batRuns: 2 }),
+      makeBall(4, { matchId: match.id, inningsNumber: 2, battingSideId: casualB.id, bowlingSideId: casualA.id, strikerId: 'q1', nonStrikerId: 'q2', bowlerId: 'cp1', batRuns: 0 }),
+    ];
+
+    const diag = computeAllPlayerCareerStatsWithDiagnostics([match], deliveries);
+    assert.equal(diag.excludedMatches.length, 0);
+
+    const cpUnified = diag.stats.get('cp1')!;
+    assert.equal(cpUnified.matches, 1);
+    assert.equal(cpUnified.inningsBowled, 2);
+    assert.equal(cpUnified.legalBallsBowled, 4);
+    assert.equal(cpUnified.runsConceded, 3);
+    assert.equal(cpUnified.wickets, 1);
+    assert.equal(cpUnified.catches, 1);
+
+    const cpCasualB = diag.teamStats.get('cp1')!.get('casual-beta-02')!;
+    const cpCasualA = diag.teamStats.get('cp1')!.get('casual-alpha-01')!;
+    assert.equal(cpCasualB.inningsBowled, 1);
+    assert.equal(cpCasualB.wickets, 1);
+    assert.equal(cpCasualB.catches, 1);
+    assert.equal(cpCasualB.runsConceded, 1);
+    assert.equal(cpCasualA.inningsBowled, 1);
+    assert.equal(cpCasualA.wickets, 0);
+    assert.equal(cpCasualA.catches, 0);
+    assert.equal(cpCasualA.runsConceded, 2);
+  });
+
+  it('3. credits effective add-side players without appearance, ignores eligibility-only/future additions, and never double-counts', () => {
+    const config = makeConfig({ oversPerInnings: 2, ballsPerOver: 2, maxOversPerBowler: 1 });
+    const match = makeCpMatch({
+      id: 'm-cp3b2-addside',
+      config,
+      commonPlayerIds: ['cp1', 'elig_only_never_added'],
+      membershipHistory: [
+        // Effective add-side (0 <= 2 bowled balls) with NO batting/bowling/fielding -> MUST get 1 match credit (unified & sideA)
+        makeMembershipEvent('me-add-1', 'sub_a', 'add-side', 0, { sideId: 'sideA' }),
+        // Duplicate add-side for same player/side AND add-side for existing base player -> MUST NOT double-count
+        makeMembershipEvent('me-add-dup', 'sub_a', 'add-side', 1, { sideId: 'sideA' }),
+        makeMembershipEvent('me-add-base', 'a1', 'add-side', 0, { sideId: 'sideA' }),
+        // Add-side later removed after taking effect -> still credited once for participating via effective add-side
+        makeMembershipEvent('me-add-rem', 'sub_temp', 'add-side', 0, { sideId: 'sideB' }),
+        makeMembershipEvent('me-rem', 'sub_temp', 'remove', 2, { sideId: 'sideB' }),
+        // Future add-side beyond bowled-delivery count (5 > 2) -> MUST NOT count
+        makeMembershipEvent('me-future', 'sub_future', 'add-side', 5, { sideId: 'sideA' }),
+        // promote-common only without add-side or base roster -> MUST NOT count
+        makeMembershipEvent('me-promo', 'promo_only', 'promote-common', 0),
+      ],
+    });
+    const deliveries: DeliveryEvent[] = [
+      makeBall(1, { matchId: match.id, inningsNumber: 1, battingSideId: 'sideA', bowlingSideId: 'sideB', strikerId: 'a1', nonStrikerId: 'a2', bowlerId: 'b1', batRuns: 1 }),
+      makeBall(2, { matchId: match.id, inningsNumber: 1, battingSideId: 'sideA', bowlingSideId: 'sideB', strikerId: 'a2', nonStrikerId: 'a1', bowlerId: 'b1', batRuns: 2 }),
+    ];
+
+    const diag = computeAllPlayerCareerStatsWithDiagnostics([match], deliveries);
+    assert.equal(diag.excludedMatches.length, 0);
+
+    assert.equal(diag.stats.get('sub_a')?.matches, 1);
+    assert.equal(diag.teamStats.get('sub_a')?.get('sideA')?.matches, 1);
+    assert.equal(diag.teamStats.get('sub_a')?.get('sideA')?.inningsBatted, 0);
+    assert.equal(diag.teamStats.get('sub_a')?.get('sideA')?.inningsBowled, 0);
+
+    assert.equal(diag.stats.get('sub_temp')?.matches, 1);
+    assert.equal(diag.teamStats.get('sub_temp')?.get('sideB')?.matches, 1);
+
+    assert.equal(diag.stats.get('a1')?.matches, 1);
+    assert.equal(diag.teamStats.get('a1')?.get('sideA')?.matches, 1);
+
+    assert.equal(diag.stats.get('cp1')?.matches, 1);
+    assert.equal(diag.teamStats.get('cp1')?.get('sideA')?.matches, 1);
+    assert.equal(diag.teamStats.get('cp1')?.get('sideB')?.matches, 1);
+
+    assert.equal(diag.stats.get('elig_only_never_added'), undefined);
+    assert.equal(diag.stats.get('sub_future'), undefined);
+    assert.equal(diag.stats.get('promo_only'), undefined);
+  });
+
+  it('4. excludes an entire match when either Innings 1 or Innings 2 has blocking errors and reports diagnostics', () => {
+    const config = makeConfig({ oversPerInnings: 2, ballsPerOver: 2, maxOversPerBowler: 1 });
+    const matchBadInn1 = makeCpMatch({ id: 'm-bad-inn1', title: 'Bad Inn 1', date: '2026-12-20', config });
+    const badInn1Deliveries: DeliveryEvent[] = [
+      // Partial explicit side in Innings 1
+      makeBall(1, { matchId: matchBadInn1.id, inningsNumber: 1, battingSideId: 'sideA', bowlingSideId: undefined, strikerId: 'a1', nonStrikerId: 'a2', bowlerId: 'b1', batRuns: 6 }),
+      // Valid Innings 2 that MUST ALSO be excluded
+      makeBall(2, { matchId: matchBadInn1.id, inningsNumber: 2, battingSideId: 'sideB', bowlingSideId: 'sideA', strikerId: 'b1', nonStrikerId: 'b2', bowlerId: 'a1', batRuns: 4 }),
+    ];
+
+    const matchBadInn2 = makeCpMatch({ id: 'm-bad-inn2', title: 'Bad Inn 2', date: '2026-12-21', config });
+    const badInn2Deliveries: DeliveryEvent[] = [
+      // Valid Innings 1 that MUST ALSO be excluded
+      makeBall(1, { matchId: matchBadInn2.id, inningsNumber: 1, battingSideId: 'sideA', bowlingSideId: 'sideB', strikerId: 'a1', nonStrikerId: 'a2', bowlerId: 'b1', batRuns: 4 }),
+      // Innings 2 invalid bowler (a5 not in sideA)
+      makeBall(2, { matchId: matchBadInn2.id, inningsNumber: 2, battingSideId: 'sideB', bowlingSideId: 'sideA', strikerId: 'b1', nonStrikerId: 'b2', bowlerId: 'b_invalid', batRuns: 2 }),
+    ];
+
+    const diag = computeAllPlayerCareerStatsWithDiagnostics(
+      [matchBadInn1, matchBadInn2],
+      [...badInn1Deliveries, ...badInn2Deliveries]
+    );
+
+    assert.equal(diag.stats.size, 0, 'invalid matches must contribute zero unified stats or match credits');
+    assert.equal(diag.teamStats.size, 0, 'invalid matches must contribute zero team-wise stats');
+    assert.equal(diag.excludedMatches.length, 2);
+
+    const ex1 = diag.excludedMatches.find((m) => m.matchId === 'm-bad-inn1')!;
+    // Innings 2 also validates priorInningsEvents (Innings 1), so a bad Inn 1 side attribution flags [1, 2]
+    assert.deepEqual(ex1.inningsNumbers, [1, 2]);
+    assert.ok(ex1.issueCodes.includes('partial-explicit-sides'));
+    assert.ok(ex1.errorCount >= 1);
+    assert.ok(ex1.reasons.some((r) => r.includes('Innings 1')));
+
+    const ex2 = diag.excludedMatches.find((m) => m.matchId === 'm-bad-inn2')!;
+    assert.deepEqual(ex2.inningsNumbers, [2]);
+    assert.ok(ex2.issueCodes.includes('bowler-not-eligible-on-side'));
+    assert.ok(ex2.errorCount >= 1);
+    assert.ok(ex2.reasons.some((r) => r.includes('Innings 2')));
+  });
+
+  it('5. aggregates valid matches normally in mixed datasets and recovers cleanly when invalid deliveries are fixed', () => {
+    const config = makeConfig({ oversPerInnings: 2, ballsPerOver: 2, maxOversPerBowler: 1 });
+    const validMatch = makeCpMatch({ id: 'm-valid', title: 'Valid Match', config });
+    const validDeliveries: DeliveryEvent[] = [
+      makeBall(1, { matchId: validMatch.id, inningsNumber: 1, battingSideId: 'sideA', bowlingSideId: 'sideB', strikerId: 'a1', nonStrikerId: 'a2', bowlerId: 'b1', batRuns: 4 }),
+    ];
+
+    const brokenMatch = makeCpMatch({ id: 'm-broken', title: 'Fixable Match', config });
+    const brokenDeliveries: DeliveryEvent[] = [
+      makeBall(1, { matchId: brokenMatch.id, inningsNumber: 1, battingSideId: 'sideA', bowlingSideId: 'sideA', strikerId: 'a1', nonStrikerId: 'a2', bowlerId: 'b1', batRuns: 6 }),
+    ];
+
+    const mixed = computeAllPlayerCareerStatsWithDiagnostics(
+      [validMatch, brokenMatch],
+      [...validDeliveries, ...brokenDeliveries]
+    );
+    assert.equal(mixed.excludedMatches.length, 1);
+    assert.equal(mixed.excludedMatches[0].matchId, 'm-broken');
+    assert.equal(mixed.stats.get('a1')?.matches, 1);
+    assert.equal(mixed.stats.get('a1')?.runs, 4);
+    assert.equal(mixed.teamStats.get('a1')?.get('sideA')?.runs, 4);
+
+    // Fix the invalid bowlingSideId -> clean recovery includes both matches and clears excludedMatches
+    const fixedDeliveries = brokenDeliveries.map((d) => ({ ...d, bowlingSideId: 'sideB' }));
+    const recovered = computeAllPlayerCareerStatsWithDiagnostics(
+      [validMatch, brokenMatch],
+      [...validDeliveries, ...fixedDeliveries]
+    );
+    assert.equal(recovered.excludedMatches.length, 0);
+    assert.equal(recovered.stats.get('a1')?.matches, 2);
+    assert.equal(recovered.stats.get('a1')?.runs, 10);
+    assert.equal(recovered.teamStats.get('a1')?.get('sideA')?.matches, 2);
+    assert.equal(recovered.teamStats.get('a1')?.get('sideA')?.runs, 10);
+  });
+
+  it('6. preserves legacy non-CP parity, skips abandoned/zero-delivery matches without diagnostics, and never mutates match records', () => {
+    const config = makeConfig({ oversPerInnings: 2, ballsPerOver: 2, maxOversPerBowler: 1 });
+    const legacyMatch = makeMatch({
+      id: 'm-legacy',
+      title: 'Legacy Match',
+      config,
+      // Even if a stray membershipHistory array exists on a non-CP match, legacy mode ignores it
+      membershipHistory: [makeMembershipEvent('me-ignored', 'ghost_player', 'add-side', 0, { sideId: 'sideA' })],
+    });
+    const abandonedMatch = makeMatch({ id: 'm-abandoned', title: 'Abandoned', status: 'abandoned', config });
+    const emptyMatch = makeMatch({ id: 'm-empty', title: 'No Balls', config });
+
+    const beforeSnapshot = JSON.stringify([legacyMatch, abandonedMatch, emptyMatch]);
+    const deliveries: DeliveryEvent[] = [
+      makeBall(1, { matchId: legacyMatch.id, inningsNumber: 1, strikerId: 'a1', nonStrikerId: 'a2', bowlerId: 'b1', batRuns: 3 }),
+      makeBall(1, { matchId: abandonedMatch.id, inningsNumber: 1, strikerId: 'a1', nonStrikerId: 'a2', bowlerId: 'b1', batRuns: 6 }),
+    ];
+
+    const diag = computeAllPlayerCareerStatsWithDiagnostics(
+      [legacyMatch, abandonedMatch, emptyMatch],
+      deliveries
+    );
+
+    assert.equal(diag.excludedMatches.length, 0, 'abandoned and 0-delivery matches must not enter excludedMatches');
+    assert.equal(diag.stats.get('a1')?.matches, 1);
+    assert.equal(diag.stats.get('a1')?.runs, 3);
+    assert.equal(diag.stats.get('ghost_player'), undefined, 'non-CP legacy matches must ignore membershipHistory');
+    assert.equal(diag.teamStats.get('a1')?.get('sideA')?.runs, 3);
+    assert.equal(JSON.stringify([legacyMatch, abandonedMatch, emptyMatch]), beforeSnapshot, 'matches must never be mutated');
+  });
+});
+

@@ -1,11 +1,13 @@
 import type {
   BatsmanInningsStats,
   BowlerInningsStats,
+  CareerStatsWithDiagnosticsResult,
   ComputedDelivery,
   ComputedInnings,
   DeliveryEvent,
   DismissalRuleSet,
   DismissalType,
+  ExcludedCareerMatch,
   ExtrasBreakdown,
   FallOfWicket,
   InningsStateMeta,
@@ -16,6 +18,7 @@ import type {
   OverSummary,
   Partnership,
   PlayerCareerStats,
+  PlayerTeamStats,
   WicketInfo,
 } from '../types/cricket';
 import {
@@ -26,6 +29,7 @@ import {
   isCommonPlayerEnabled,
   resolveDeliverySides,
   resolveFrozenMaxWickets,
+  sortMembershipEvents,
   validateCommonPlayerDeliveryEligibility,
   type DeliverySideErrorCode,
   type DeliverySideResolution,
@@ -1990,11 +1994,179 @@ export function computeMatchResult(
   };
 }
 
-export function computeAllPlayerCareerStats(
+function createEmptyCareerStats(playerId: string): PlayerCareerStats {
+  return {
+    playerId,
+    matches: 0,
+    inningsBatted: 0,
+    runs: 0,
+    ballsFaced: 0,
+    notOuts: 0,
+    dismissals: 0,
+    highestScore: 0,
+    highestScoreNotOut: false,
+    average: 0,
+    strikeRate: 0,
+    fours: 0,
+    sixes: 0,
+    thirties: 0,
+    fifties: 0,
+    hundreds: 0,
+    ducks: 0,
+    inningsBowled: 0,
+    legalBallsBowled: 0,
+    equivalentOvers: 0,
+    hasMixedOversFormat: false,
+    oversBowled: '0.0',
+    maidens: 0,
+    runsConceded: 0,
+    wickets: 0,
+    economy: 0,
+    bowlingAverage: 0,
+    bowlingStrikeRate: 0,
+    bestWickets: 0,
+    bestRuns: 0,
+    threeWicketHauls: 0,
+    fiveWicketHauls: 0,
+    catches: 0,
+    stumpings: 0,
+    runOuts: 0,
+  };
+}
+
+function applyBattingAppearance(
+  st: PlayerCareerStats,
+  b: Pick<BatsmanInningsStats, 'runs' | 'balls' | 'fours' | 'sixes' | 'isOut'>
+): void {
+  if (b.balls <= 0 && !b.isOut) return;
+  st.inningsBatted += 1;
+  st.runs += b.runs;
+  st.ballsFaced += b.balls;
+  st.fours += b.fours;
+  st.sixes += b.sixes;
+  if (!b.isOut) st.notOuts += 1;
+  if (b.runs > st.highestScore || (b.runs === st.highestScore && !b.isOut)) {
+    st.highestScore = b.runs;
+    st.highestScoreNotOut = !b.isOut;
+  }
+  if (b.runs >= 100) st.hundreds += 1;
+  else if (b.runs >= 50) st.fifties += 1;
+  else if (b.runs >= 30) st.thirties += 1;
+  if (b.runs === 0 && b.isOut) st.ducks += 1;
+}
+
+function applyBowlingAppearance(
+  st: PlayerCareerStats,
+  bw: Pick<BowlerInningsStats, 'legalBalls' | 'wides' | 'noBalls' | 'maidens' | 'runsConceded' | 'wickets'>,
+  matchBpo: number,
+  bpoSet: Set<number>
+): void {
+  if (bw.legalBalls === 0 && bw.wides === 0 && bw.noBalls === 0) return;
+  st.inningsBowled += 1;
+  st.legalBallsBowled += bw.legalBalls;
+  st.equivalentOvers = (st.equivalentOvers ?? 0) + bw.legalBalls / matchBpo;
+  bpoSet.add(matchBpo);
+
+  st.maidens += bw.maidens;
+  st.runsConceded += bw.runsConceded;
+  st.wickets += bw.wickets;
+  if (bw.wickets >= 5) st.fiveWicketHauls += 1;
+  else if (bw.wickets >= 3) st.threeWicketHauls += 1;
+
+  if (
+    st.inningsBowled === 1 ||
+    bw.wickets > st.bestWickets ||
+    (bw.wickets === st.bestWickets && bw.runsConceded < st.bestRuns)
+  ) {
+    st.bestWickets = bw.wickets;
+    st.bestRuns = bw.runsConceded;
+  }
+}
+
+function finalizeCareerStatsEntry(st: PlayerCareerStats, bpoSet?: Set<number>): void {
+  const dismissals = st.inningsBatted - st.notOuts;
+  st.dismissals = dismissals;
+  st.average = dismissals > 0 ? round2(st.runs / dismissals) : 0;
+  st.strikeRate = calculateStrikeRate(st.runs, st.ballsFaced);
+
+  const eqOvers = st.equivalentOvers ?? 0;
+  if (bpoSet && bpoSet.size > 1) {
+    st.hasMixedOversFormat = true;
+    st.oversBowled = round2(eqOvers).toFixed(1);
+  } else {
+    const singleBpo = bpoSet && bpoSet.size === 1 ? Array.from(bpoSet)[0] : 6;
+    st.hasMixedOversFormat = false;
+    st.oversBowled = formatOvers(st.legalBallsBowled, singleBpo);
+  }
+
+  st.economy = eqOvers > 0 ? round2(st.runsConceded / eqOvers) : 0;
+  st.bowlingAverage = st.wickets > 0 ? round2(st.runsConceded / st.wickets) : 0;
+  st.bowlingStrikeRate = st.wickets > 0 ? round2(st.legalBallsBowled / st.wickets) : 0;
+}
+
+function collectMatchParticipation(
+  match: Match,
+  matchDeliveries: readonly DeliveryEvent[]
+): { unifiedPlayers: Set<string>; sidePlayers: Map<string, Set<string>> } {
+  const unifiedPlayers = new Set<string>();
+  const sidePlayers = new Map<string, Set<string>>();
+
+  const addForSide = (sideId: string, playerId: string) => {
+    if (!playerId || !sideId) return;
+    unifiedPlayers.add(playerId);
+    let set = sidePlayers.get(sideId);
+    if (!set) {
+      set = new Set<string>();
+      sidePlayers.set(sideId, set);
+    }
+    set.add(playerId);
+  };
+
+  for (const pid of match.sideA.playerIds) {
+    addForSide(match.sideA.id, pid);
+  }
+  for (const pid of match.sideB.playerIds) {
+    addForSide(match.sideB.id, pid);
+  }
+
+  // Only explicit effective `add-side` membership events add non-base players
+  // to match-played counts. Mere eligibility, `commonPlayerIds`, or future
+  // events beyond the match's bowled-delivery count do not grant match credit.
+  if (isCommonPlayerEnabled(match) && Array.isArray(match.membershipHistory)) {
+    const totalBowledDeliveries = countBowledDeliveries(matchDeliveries, isNonDeliveryMatchEvent);
+    const validSideIds = new Set<string>([match.sideA.id, match.sideB.id]);
+    const orderedEvents = sortMembershipEvents(match.membershipHistory);
+    for (const ev of orderedEvents) {
+      if (!ev || typeof ev !== 'object') continue;
+      if (ev.action !== 'add-side') continue;
+      if (
+        typeof ev.effectiveAfterDeliveryCount !== 'number' ||
+        !Number.isInteger(ev.effectiveAfterDeliveryCount) ||
+        ev.effectiveAfterDeliveryCount < 0 ||
+        ev.effectiveAfterDeliveryCount > totalBowledDeliveries
+      ) {
+        continue;
+      }
+      if (typeof ev.playerId !== 'string' || ev.playerId.trim() === '') continue;
+      if (typeof ev.sideId !== 'string' || !validSideIds.has(ev.sideId)) continue;
+      addForSide(ev.sideId, ev.playerId);
+    }
+  }
+
+  return { unifiedPlayers, sidePlayers };
+}
+
+/**
+ * Authoritative career statistics engine returning unified player totals,
+ * per-represented-side (`MatchSide.id`) team-wise breakdowns (including casual
+ * matches), and diagnostics for any matches excluded due to blocking validation
+ * errors in either innings.
+ */
+export function computeAllPlayerCareerStatsWithDiagnostics(
   matches: Match[],
   deliveries: DeliveryEvent[],
   playerNameMap: Record<string, string> = {}
-): Map<string, PlayerCareerStats> {
+): CareerStatsWithDiagnosticsResult {
   const deliveriesByMatch = new Map<string, DeliveryEvent[]>();
   for (const d of deliveries) {
     let arr = deliveriesByMatch.get(d.matchId);
@@ -2006,50 +2178,63 @@ export function computeAllPlayerCareerStats(
   }
 
   const statsMap = new Map<string, PlayerCareerStats>();
+  const teamStatsMap = new Map<string, Map<string, PlayerTeamStats>>();
+  const excludedMatches: ExcludedCareerMatch[] = [];
   const bowlerBallsPerOverSet = new Map<string, Set<number>>();
-  const ensure = (playerId: string): PlayerCareerStats => {
+  const teamBowlerBallsPerOverSet = new Map<string, Set<number>>();
+
+  const ensureUnified = (playerId: string): PlayerCareerStats => {
     let st = statsMap.get(playerId);
     if (!st) {
-      st = {
-        playerId,
-        matches: 0,
-        inningsBatted: 0,
-        runs: 0,
-        ballsFaced: 0,
-        notOuts: 0,
-        dismissals: 0,
-        highestScore: 0,
-        highestScoreNotOut: false,
-        average: 0,
-        strikeRate: 0,
-        fours: 0,
-        sixes: 0,
-        thirties: 0,
-        fifties: 0,
-        hundreds: 0,
-        ducks: 0,
-        inningsBowled: 0,
-        legalBallsBowled: 0,
-        equivalentOvers: 0,
-        hasMixedOversFormat: false,
-        oversBowled: '0.0',
-        maidens: 0,
-        runsConceded: 0,
-        wickets: 0,
-        economy: 0,
-        bowlingAverage: 0,
-        bowlingStrikeRate: 0,
-        bestWickets: 0,
-        bestRuns: 0,
-        threeWicketHauls: 0,
-        fiveWicketHauls: 0,
-        catches: 0,
-        stumpings: 0,
-        runOuts: 0,
-      };
+      st = createEmptyCareerStats(playerId);
       statsMap.set(playerId, st);
     }
     return st;
+  };
+
+  const ensureTeam = (
+    playerId: string,
+    sideId: string,
+    sideMeta?: Pick<MatchSide, 'name' | 'shortCode'>
+  ): PlayerTeamStats => {
+    let perSide = teamStatsMap.get(playerId);
+    if (!perSide) {
+      perSide = new Map<string, PlayerTeamStats>();
+      teamStatsMap.set(playerId, perSide);
+    }
+    let st = perSide.get(sideId);
+    if (!st) {
+      st = {
+        ...createEmptyCareerStats(playerId),
+        sideId,
+        ...(sideMeta?.name !== undefined ? { sideName: sideMeta.name } : {}),
+        ...(sideMeta?.shortCode !== undefined ? { sideShortCode: sideMeta.shortCode } : {}),
+      };
+      perSide.set(sideId, st);
+    } else if (sideMeta) {
+      st.sideName = sideMeta.name;
+      st.sideShortCode = sideMeta.shortCode;
+    }
+    return st;
+  };
+
+  const ensureUnifiedBpoSet = (playerId: string): Set<number> => {
+    let set = bowlerBallsPerOverSet.get(playerId);
+    if (!set) {
+      set = new Set<number>();
+      bowlerBallsPerOverSet.set(playerId, set);
+    }
+    return set;
+  };
+
+  const ensureTeamBpoSet = (playerId: string, sideId: string): Set<number> => {
+    const key = `${playerId}\0${sideId}`;
+    let set = teamBowlerBallsPerOverSet.get(key);
+    if (!set) {
+      set = new Set<number>();
+      teamBowlerBallsPerOverSet.set(key, set);
+    }
+    return set;
   };
 
   for (const match of matches) {
@@ -2061,11 +2246,6 @@ export function computeAllPlayerCareerStats(
       Number.isFinite(match.config.ballsPerOver) && match.config.ballsPerOver >= 1
         ? match.config.ballsPerOver
         : 6;
-
-    const seenPlayers = new Set<string>([...match.sideA.playerIds, ...match.sideB.playerIds]);
-    for (const pid of seenPlayers) {
-      ensure(pid).matches += 1;
-    }
 
     const inn1Meta = match.inningsMeta[1];
     const inn1Computed = inn1Meta
@@ -2095,101 +2275,274 @@ export function computeAllPlayerCareerStats(
         )
       : undefined;
 
+    // Exclude the entire match from authoritative unified & team-wise stats
+    // whenever either innings contains blocking validation errors.
+    const blockingInnings: (1 | 2)[] = [];
+    const reasonsSet = new Set<string>();
+    const issueCodesSet = new Set<string>();
+    let errorCount = 0;
+
+    for (const [innNum, innRes] of [
+      [1, inn1Computed],
+      [2, inn2Computed],
+    ] as const) {
+      if (!innRes?.hasBlockingValidationErrors) continue;
+      blockingInnings.push(innNum);
+      const blockingIssues = (innRes.validationIssues ?? []).filter(
+        (issue) => issue.severity === 'error'
+      );
+      errorCount += blockingIssues.length;
+      for (const issue of blockingIssues) {
+        issueCodesSet.add(issue.code);
+        reasonsSet.add(`Innings ${innNum}: ${issue.message}`);
+      }
+      if (blockingIssues.length === 0) {
+        reasonsSet.add(`Innings ${innNum}: Blocking validation error detected.`);
+      }
+    }
+
+    if (blockingInnings.length > 0) {
+      excludedMatches.push({
+        matchId: match.id,
+        title: match.title,
+        date: match.date,
+        inningsNumbers: blockingInnings,
+        reasons: Array.from(reasonsSet),
+        issueCodes: Array.from(issueCodesSet),
+        errorCount: Math.max(1, errorCount),
+      });
+      continue;
+    }
+
+    const sideMetaById = new Map<string, MatchSide>([
+      [match.sideA.id, match.sideA],
+      [match.sideB.id, match.sideB],
+    ]);
+
+    const { unifiedPlayers, sidePlayers } = collectMatchParticipation(match, matchDeliveries);
+    for (const pid of unifiedPlayers) {
+      ensureUnified(pid).matches += 1;
+    }
+    for (const [sideId, playerSet] of sidePlayers.entries()) {
+      const sideMeta = sideMetaById.get(sideId);
+      for (const pid of playerSet) {
+        ensureTeam(pid, sideId, sideMeta).matches += 1;
+      }
+    }
+
     const computedInningsList = [inn1Computed, inn2Computed].filter(
-      (x): x is ComputedInnings => Boolean(x)
+      (x): x is ComputedInningsResult => Boolean(x)
     );
 
     for (const inn of computedInningsList) {
+      // Unified totals (derived directly from valid ComputedInningsResult)
       for (const b of inn.battingStats) {
         if (!b.didBat) continue;
-        const st = ensure(b.playerId);
-        // Only count innings batted if player faced a ball or got out
-        if (b.balls > 0 || b.isOut) {
-          st.inningsBatted += 1;
-          st.runs += b.runs;
-          st.ballsFaced += b.balls;
-          st.fours += b.fours;
-          st.sixes += b.sixes;
-          if (!b.isOut) st.notOuts += 1;
-          if (b.runs > st.highestScore || (b.runs === st.highestScore && !b.isOut)) {
-            st.highestScore = b.runs;
-            st.highestScoreNotOut = !b.isOut;
-          }
-          if (b.runs >= 100) st.hundreds += 1;
-          else if (b.runs >= 50) st.fifties += 1;
-          else if (b.runs >= 30) st.thirties += 1;
-          if (b.runs === 0 && b.isOut) st.ducks += 1;
-        }
+        applyBattingAppearance(ensureUnified(b.playerId), b);
       }
 
       for (const bw of inn.bowlingStats) {
-        if (bw.legalBalls === 0 && bw.wides === 0 && bw.noBalls === 0) continue;
-        const st = ensure(bw.playerId);
-        st.inningsBowled += 1;
-        st.legalBallsBowled += bw.legalBalls;
-        st.equivalentOvers = (st.equivalentOvers ?? 0) + bw.legalBalls / matchBpo;
-        let bpoSet = bowlerBallsPerOverSet.get(bw.playerId);
-        if (!bpoSet) {
-          bpoSet = new Set<number>();
-          bowlerBallsPerOverSet.set(bw.playerId, bpoSet);
-        }
-        bpoSet.add(matchBpo);
-
-        st.maidens += bw.maidens;
-        st.runsConceded += bw.runsConceded;
-        st.wickets += bw.wickets;
-        if (bw.wickets >= 5) st.fiveWicketHauls += 1;
-        else if (bw.wickets >= 3) st.threeWicketHauls += 1;
-
-        if (
-          st.inningsBowled === 1 ||
-          bw.wickets > st.bestWickets ||
-          (bw.wickets === st.bestWickets && bw.runsConceded < st.bestRuns)
-        ) {
-          st.bestWickets = bw.wickets;
-          st.bestRuns = bw.runsConceded;
-        }
+        applyBowlingAppearance(ensureUnified(bw.playerId), bw, matchBpo, ensureUnifiedBpoSet(bw.playerId));
       }
 
-      // Fielding events (skip dismissals disallowed on free hits)
       for (const d of inn.deliveries) {
         if (d.isWicketDisallowedOnFreeHit) continue;
         const w = d.event.wicket;
         if (!w) continue;
         if (w.dismissalType === 'caught-and-bowled' && d.event.bowlerId) {
-          ensure(d.event.bowlerId).catches += 1;
+          ensureUnified(d.event.bowlerId).catches += 1;
         } else if (w.fielderId) {
-          if (w.dismissalType === 'caught') ensure(w.fielderId).catches += 1;
-          if (w.dismissalType === 'stumped') ensure(w.fielderId).stumpings += 1;
-          if (w.dismissalType === 'run-out') ensure(w.fielderId).runOuts += 1;
+          if (w.dismissalType === 'caught') ensureUnified(w.fielderId).catches += 1;
+          if (w.dismissalType === 'stumped') ensureUnified(w.fielderId).stumpings += 1;
+          if (w.dismissalType === 'run-out') ensureUnified(w.fielderId).runOuts += 1;
+        }
+      }
+
+      // Team-wise breakdowns attributed per delivery via resolveDeliverySidesSafely.
+      const distinctBatSides = new Set<string>();
+      const distinctBowlSides = new Set<string>();
+      const resolvedDeliveries: Array<{ d: ComputedDelivery; battingSideId: string; bowlingSideId: string }> = [];
+      for (const d of inn.deliveries) {
+        const res = resolveDeliverySidesSafely(match, d.event);
+        if (!res.valid) continue;
+        distinctBatSides.add(res.battingSideId);
+        distinctBowlSides.add(res.bowlingSideId);
+        resolvedDeliveries.push({
+          d,
+          battingSideId: res.battingSideId,
+          bowlingSideId: res.bowlingSideId,
+        });
+      }
+
+      if (distinctBatSides.size === 1) {
+        const batSideId = Array.from(distinctBatSides)[0];
+        const batSideMeta = sideMetaById.get(batSideId);
+        for (const b of inn.battingStats) {
+          if (!b.didBat) continue;
+          applyBattingAppearance(ensureTeam(b.playerId, batSideId, batSideMeta), b);
+        }
+      } else if (distinctBatSides.size > 1) {
+        const sideBatAcc = new Map<string, { playerId: string; sideId: string; runs: number; balls: number; fours: number; sixes: number; isOut: boolean }>();
+        const ensureBatAcc = (playerId: string, sideId: string) => {
+          const key = `${playerId}\0${sideId}`;
+          let acc = sideBatAcc.get(key);
+          if (!acc) {
+            acc = { playerId, sideId, runs: 0, balls: 0, fours: 0, sixes: 0, isOut: false };
+            sideBatAcc.set(key, acc);
+          }
+          return acc;
+        };
+        let lastStrikerId = '';
+        for (const { d, battingSideId } of resolvedDeliveries) {
+          const ev = d.event;
+          const isRetirementOnly = isNonDeliveryMatchEvent(ev);
+          const rawStriker = ev.strikerId || lastStrikerId;
+          const effectiveStriker =
+            ev.swapStrikeBefore === true && rawStriker && ev.nonStrikerId
+              ? ev.nonStrikerId
+              : rawStriker;
+          if (effectiveStriker) lastStrikerId = effectiveStriker;
+
+          if (effectiveStriker && !isRetirementOnly) {
+            const acc = ensureBatAcc(effectiveStriker, battingSideId);
+            if (isBatterBallFaced(ev)) acc.balls += 1;
+            const runsInfo = getDeliveryRuns(ev, match.config);
+            if (ev.extraType !== 'wide' && ev.extraType !== 'bye' && ev.extraType !== 'leg-bye') {
+              if (ev.batRuns > 0 || runsInfo.batOverthrowAdd > 0) {
+                acc.runs += Math.max(0, ev.batRuns || 0) + runsInfo.batOverthrowAdd;
+                if (ev.batRuns === 4) acc.fours += 1;
+                if (ev.batRuns === 6) acc.sixes += 1;
+              }
+            }
+          }
+          if (!d.isWicketDisallowedOnFreeHit && ev.wicket && ev.wicket.dismissalType !== 'retired-hurt') {
+            const dismissedId = ev.wicket.dismissedPlayerId || effectiveStriker;
+            if (dismissedId) {
+              ensureBatAcc(dismissedId, battingSideId).isOut = true;
+            }
+          }
+        }
+        for (const acc of sideBatAcc.values()) {
+          applyBattingAppearance(
+            ensureTeam(acc.playerId, acc.sideId, sideMetaById.get(acc.sideId)),
+            acc
+          );
+        }
+      }
+
+      if (distinctBowlSides.size === 1) {
+        const bowlSideId = Array.from(distinctBowlSides)[0];
+        const bowlSideMeta = sideMetaById.get(bowlSideId);
+        for (const bw of inn.bowlingStats) {
+          applyBowlingAppearance(
+            ensureTeam(bw.playerId, bowlSideId, bowlSideMeta),
+            bw,
+            matchBpo,
+            ensureTeamBpoSet(bw.playerId, bowlSideId)
+          );
+        }
+      } else if (distinctBowlSides.size > 1) {
+        const sideBowlAcc = new Map<string, { playerId: string; sideId: string; legalBalls: number; wides: number; noBalls: number; maidens: number; runsConceded: number; wickets: number }>();
+        const ensureBowlAcc = (playerId: string, sideId: string) => {
+          const key = `${playerId}\0${sideId}`;
+          let acc = sideBowlAcc.get(key);
+          if (!acc) {
+            acc = { playerId, sideId, legalBalls: 0, wides: 0, noBalls: 0, maidens: 0, runsConceded: 0, wickets: 0 };
+            sideBowlAcc.set(key, acc);
+          }
+          return acc;
+        };
+        const overSideByNumber = new Map<number, Set<string>>();
+        let lastBowlerId = '';
+        for (const { d, bowlingSideId } of resolvedDeliveries) {
+          const ev = d.event;
+          if (isNonDeliveryMatchEvent(ev)) continue;
+          const bowlerId = ev.bowlerId || lastBowlerId;
+          if (!bowlerId) continue;
+          lastBowlerId = bowlerId;
+          const acc = ensureBowlAcc(bowlerId, bowlingSideId);
+          const runsInfo = getDeliveryRuns(ev, match.config);
+          if (d.isLegal) acc.legalBalls += 1;
+          acc.runsConceded += d.bowlerRunsThisBall;
+          if (runsInfo.wideAdd > 0) acc.wides += 1;
+          if (runsInfo.noBallAdd > 0) acc.noBalls += 1;
+          if (d.isWicketCreditToBowler) acc.wickets += 1;
+          let sides = overSideByNumber.get(d.overNumber);
+          if (!sides) {
+            sides = new Set<string>();
+            overSideByNumber.set(d.overNumber, sides);
+          }
+          sides.add(bowlingSideId);
+        }
+        for (const ov of inn.overs) {
+          const ovSides = overSideByNumber.get(ov.overNumber);
+          if (
+            ov.isMaiden &&
+            ov.bowlerId &&
+            (!ov.bowlerIds || ov.bowlerIds.length === 1) &&
+            ovSides &&
+            ovSides.size === 1
+          ) {
+            const ovSideId = Array.from(ovSides)[0];
+            ensureBowlAcc(ov.bowlerId, ovSideId).maidens += 1;
+          }
+        }
+        for (const acc of sideBowlAcc.values()) {
+          applyBowlingAppearance(
+            ensureTeam(acc.playerId, acc.sideId, sideMetaById.get(acc.sideId)),
+            acc,
+            matchBpo,
+            ensureTeamBpoSet(acc.playerId, acc.sideId)
+          );
+        }
+      }
+
+      // Fielding events attributed to actual delivery bowling side
+      for (const { d, bowlingSideId } of resolvedDeliveries) {
+        if (d.isWicketDisallowedOnFreeHit) continue;
+        const w = d.event.wicket;
+        if (!w) continue;
+        const bowlSideMeta = sideMetaById.get(bowlingSideId);
+        if (w.dismissalType === 'caught-and-bowled' && d.event.bowlerId) {
+          ensureTeam(d.event.bowlerId, bowlingSideId, bowlSideMeta).catches += 1;
+        } else if (w.fielderId) {
+          if (w.dismissalType === 'caught') {
+            ensureTeam(w.fielderId, bowlingSideId, bowlSideMeta).catches += 1;
+          }
+          if (w.dismissalType === 'stumped') {
+            ensureTeam(w.fielderId, bowlingSideId, bowlSideMeta).stumpings += 1;
+          }
+          if (w.dismissalType === 'run-out') {
+            ensureTeam(w.fielderId, bowlingSideId, bowlSideMeta).runOuts += 1;
+          }
         }
       }
     }
   }
 
   for (const st of statsMap.values()) {
-    const dismissals = st.inningsBatted - st.notOuts;
-    st.dismissals = dismissals;
-    st.average = dismissals > 0 ? round2(st.runs / dismissals) : 0;
-    st.strikeRate = calculateStrikeRate(st.runs, st.ballsFaced);
-
-    const bpoSet = bowlerBallsPerOverSet.get(st.playerId);
-    const eqOvers = st.equivalentOvers ?? 0;
-    if (bpoSet && bpoSet.size > 1) {
-      st.hasMixedOversFormat = true;
-      st.oversBowled = round2(eqOvers).toFixed(1);
-    } else {
-      const singleBpo = bpoSet && bpoSet.size === 1 ? Array.from(bpoSet)[0] : 6;
-      st.hasMixedOversFormat = false;
-      st.oversBowled = formatOvers(st.legalBallsBowled, singleBpo);
-    }
-
-    st.economy = eqOvers > 0 ? round2(st.runsConceded / eqOvers) : 0;
-    st.bowlingAverage = st.wickets > 0 ? round2(st.runsConceded / st.wickets) : 0;
-    st.bowlingStrikeRate = st.wickets > 0 ? round2(st.legalBallsBowled / st.wickets) : 0;
+    finalizeCareerStatsEntry(st, bowlerBallsPerOverSet.get(st.playerId));
   }
 
-  return statsMap;
+  for (const [playerId, perSide] of teamStatsMap.entries()) {
+    for (const [sideId, st] of perSide.entries()) {
+      finalizeCareerStatsEntry(st, teamBowlerBallsPerOverSet.get(`${playerId}\0${sideId}`));
+    }
+  }
+
+  return {
+    stats: statsMap,
+    teamStats: teamStatsMap,
+    excludedMatches,
+  };
+}
+
+export function computeAllPlayerCareerStats(
+  matches: Match[],
+  deliveries: DeliveryEvent[],
+  playerNameMap: Record<string, string> = {}
+): Map<string, PlayerCareerStats> {
+  return computeAllPlayerCareerStatsWithDiagnostics(matches, deliveries, playerNameMap).stats;
 }
 
 export function buildMatchTextSummary(

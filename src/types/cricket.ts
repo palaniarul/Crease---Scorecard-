@@ -446,6 +446,38 @@ export interface PlayerCareerStats {
   runOuts: number;
 }
 
+export interface PlayerTeamStats extends PlayerCareerStats {
+  /** Represented side ID (`MatchSide.id`), including generated side IDs for casual matches. */
+  sideId: string;
+  /** Latest known side name from valid contributing match records (informational). */
+  sideName?: string;
+  /** Latest known side short code from valid contributing match records (informational). */
+  sideShortCode?: string;
+}
+
+export interface ExcludedCareerMatch {
+  matchId: string;
+  title: string;
+  date: string;
+  /** Innings numbers containing blocking validation errors (e.g., [1], [2], or [1, 2]). */
+  inningsNumbers: (1 | 2)[];
+  /** Human-readable reason(s) explaining why the match was excluded. */
+  reasons: string[];
+  /** Distinct blocking validation issue codes detected across the match. */
+  issueCodes: string[];
+  /** Total count of blocking validation error entries detected. */
+  errorCount: number;
+}
+
+export interface CareerStatsWithDiagnosticsResult {
+  /** Authoritative unified per-player career totals (invalid matches excluded). */
+  stats: Map<string, PlayerCareerStats>;
+  /** Authoritative per-player, per-represented-side (`MatchSide.id`) stats (invalid matches excluded). */
+  teamStats: Map<string, Map<string, PlayerTeamStats>>;
+  /** Diagnostics for matches excluded from career aggregation due to blocking validation errors. */
+  excludedMatches: ExcludedCareerMatch[];
+}
+
 export interface BackupPayload {
   schemaVersion: number;
   app: 'crease-cricket-scorecard';
