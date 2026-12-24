@@ -15,8 +15,14 @@ import {
   getEffectiveMatchConfig,
   getExternalFieldingPenaltyRuns,
   getMatchSidesForInnings,
+  isNonDeliveryMatchEvent,
   reconstructInningsDeliveries,
 } from '../engine/scoring';
+import {
+  formatPlayerDisplayName,
+  getEligibleRosterForSideAtDeliveryCount,
+  isCommonPlayerEnabled,
+} from '../engine/commonPlayer';
 import {
   applyEditExtraTypeChange,
   canDismissNonStriker,
@@ -25,6 +31,86 @@ import {
   normalizeEditedDelivery,
   supportsFielderSelection,
 } from '../utils/scoringUi';
+
+/**
+ * Counts bowled deliveries completed across the entire match immediately BEFORE
+ * `targetBall`. Wides and no-balls count; non-delivery events do not.
+ */
+export function getBowledDeliveryCountBeforeTarget(
+  allDeliveries: readonly DeliveryEvent[],
+  targetBall: Pick<DeliveryEvent, 'id' | 'inningsNumber' | 'sequence' | 'timestamp'>
+): number {
+  const ordered = [...allDeliveries].sort(
+    (a, b) =>
+      a.inningsNumber - b.inningsNumber ||
+      a.sequence - b.sequence ||
+      a.timestamp - b.timestamp ||
+      a.id.localeCompare(b.id)
+  );
+  let bowled = 0;
+  for (const d of ordered) {
+    if (d.id === targetBall.id) {
+      return bowled;
+    }
+    if (!isNonDeliveryMatchEvent(d)) {
+      bowled += 1;
+    }
+  }
+  // Fallback when targetBall isn't present in allDeliveries: count strictly earlier events.
+  bowled = 0;
+  for (const d of ordered) {
+    const isBefore =
+      d.inningsNumber < targetBall.inningsNumber ||
+      (d.inningsNumber === targetBall.inningsNumber &&
+        (d.sequence < targetBall.sequence ||
+          (d.sequence === targetBall.sequence && d.timestamp < targetBall.timestamp)));
+    if (isBefore && !isNonDeliveryMatchEvent(d)) {
+      bowled += 1;
+    }
+  }
+  return bowled;
+}
+
+export function getEditDeliveryEligibleRosters(
+  match: Match,
+  inningsNumber: 1 | 2,
+  allDeliveries: readonly DeliveryEvent[],
+  targetBall: Pick<DeliveryEvent, 'id' | 'inningsNumber' | 'sequence' | 'timestamp'>,
+  activeStrikerId?: string,
+  activeNonStrikerId?: string
+): {
+  cpEnabled: boolean;
+  priorBowledCount: number;
+  battingPlayerIds: string[];
+  bowlingPlayerIds: string[];
+  fielderPlayerIds: string[];
+} {
+  const sides = getMatchSidesForInnings(match, inningsNumber);
+  const cpEnabled = isCommonPlayerEnabled(match);
+  const priorBowledCount = getBowledDeliveryCountBeforeTarget(allDeliveries, targetBall);
+  const battingPlayerIds = cpEnabled
+    ? getEligibleRosterForSideAtDeliveryCount(match, sides.battingSide.id, priorBowledCount)
+    : sides.battingSide.playerIds;
+  const bowlingPlayerIds = cpEnabled
+    ? getEligibleRosterForSideAtDeliveryCount(match, sides.bowlingSide.id, priorBowledCount)
+    : sides.bowlingSide.playerIds;
+  const excludedFielders = new Set<string>();
+  if (cpEnabled) {
+    if (activeStrikerId) excludedFielders.add(activeStrikerId);
+    if (activeNonStrikerId) excludedFielders.add(activeNonStrikerId);
+  }
+  const fielderPlayerIds = cpEnabled
+    ? bowlingPlayerIds.filter((id) => !excludedFielders.has(id))
+    : bowlingPlayerIds;
+
+  return {
+    cpEnabled,
+    priorBowledCount,
+    battingPlayerIds,
+    bowlingPlayerIds,
+    fielderPlayerIds,
+  };
+}
 
 interface EditDeliveryModalProps {
   open: boolean;
@@ -81,6 +167,35 @@ export const EditDeliveryModal: React.FC<EditDeliveryModalProps> = ({
   const inningsNumber: 1 | 2 = draft?.inningsNumber === 2 ? 2 : 1;
   const sides = useMemo(() => getMatchSidesForInnings(match, inningsNumber), [match, inningsNumber]);
   const meta = match.inningsMeta[inningsNumber];
+
+  const eligibleRosters = useMemo(() => {
+    if (!targetBall) {
+      return {
+        cpEnabled: isCommonPlayerEnabled(match),
+        priorBowledCount: 0,
+        battingPlayerIds: sides.battingSide.playerIds,
+        bowlingPlayerIds: sides.bowlingSide.playerIds,
+        fielderPlayerIds: sides.bowlingSide.playerIds,
+      };
+    }
+    return getEditDeliveryEligibleRosters(
+      match,
+      inningsNumber,
+      allDeliveries,
+      targetBall,
+      draft?.strikerId,
+      draft?.nonStrikerId
+    );
+  }, [
+    match,
+    inningsNumber,
+    allDeliveries,
+    targetBall,
+    draft?.strikerId,
+    draft?.nonStrikerId,
+    sides.battingSide.playerIds,
+    sides.bowlingSide.playerIds,
+  ]);
 
   const oldInningsEvents = useMemo(
     () =>
@@ -575,9 +690,14 @@ export const EditDeliveryModal: React.FC<EditDeliveryModalProps> = ({
                   }
                   className="w-full min-h-[42px] px-3 rounded-xl bg-[#F4F6F5] dark:bg-[#0B110E] border border-[#DFE4E1] dark:border-[#23302A] text-sm disabled:opacity-60"
                 >
-                  {sides.bowlingSide.playerIds.map((id) => (
+                  {eligibleRosters.bowlingPlayerIds.map((id) => (
                     <option key={id} value={id}>
-                      {playerMap.get(id)?.name || id}
+                      {formatPlayerDisplayName(
+                        playerMap.get(id)?.name || id,
+                        id,
+                        match,
+                        eligibleRosters.priorBowledCount
+                      )}
                     </option>
                   ))}
                 </select>
@@ -601,9 +721,14 @@ export const EditDeliveryModal: React.FC<EditDeliveryModalProps> = ({
                   }}
                   className="w-full min-h-[42px] px-3 rounded-xl bg-[#F4F6F5] dark:bg-[#0B110E] border border-[#DFE4E1] dark:border-[#23302A] text-sm disabled:opacity-60"
                 >
-                  {sides.battingSide.playerIds.map((id) => (
+                  {eligibleRosters.battingPlayerIds.map((id) => (
                     <option key={id} value={id}>
-                      {playerMap.get(id)?.name || id}
+                      {formatPlayerDisplayName(
+                        playerMap.get(id)?.name || id,
+                        id,
+                        match,
+                        eligibleRosters.priorBowledCount
+                      )}
                     </option>
                   ))}
                 </select>
@@ -619,11 +744,16 @@ export const EditDeliveryModal: React.FC<EditDeliveryModalProps> = ({
                   className="w-full min-h-[42px] px-3 rounded-xl bg-[#F4F6F5] dark:bg-[#0B110E] border border-[#DFE4E1] dark:border-[#23302A] text-sm disabled:opacity-60"
                 >
                   <option value="">{match.config.lastManBatting ? 'None' : 'Select...'}</option>
-                  {sides.battingSide.playerIds
+                  {eligibleRosters.battingPlayerIds
                     .filter((id) => id !== draft.strikerId)
                     .map((id) => (
                       <option key={id} value={id}>
-                        {playerMap.get(id)?.name || id}
+                        {formatPlayerDisplayName(
+                          playerMap.get(id)?.name || id,
+                          id,
+                          match,
+                          eligibleRosters.priorBowledCount
+                        )}
                       </option>
                     ))}
                 </select>
@@ -728,9 +858,14 @@ export const EditDeliveryModal: React.FC<EditDeliveryModalProps> = ({
                         className="w-full min-h-[40px] px-3 rounded-xl bg-white dark:bg-[#0B110E] border border-[#DFE4E1] dark:border-[#23302A] text-sm"
                       >
                         <option value="">Unspecified / substitute</option>
-                        {sides.bowlingSide.playerIds.map((id) => (
+                        {eligibleRosters.fielderPlayerIds.map((id) => (
                           <option key={id} value={id}>
-                            {playerMap.get(id)?.name || id}
+                            {formatPlayerDisplayName(
+                              playerMap.get(id)?.name || id,
+                              id,
+                              match,
+                              eligibleRosters.priorBowledCount
+                            )}
                           </option>
                         ))}
                       </select>
@@ -749,11 +884,16 @@ export const EditDeliveryModal: React.FC<EditDeliveryModalProps> = ({
                       className="w-full min-h-[40px] px-3 rounded-xl bg-white dark:bg-[#0B110E] border border-[#DFE4E1] dark:border-[#23302A] text-sm"
                     >
                       <option value="">Choose later</option>
-                      {sides.battingSide.playerIds
+                      {eligibleRosters.battingPlayerIds
                         .filter((id) => id !== draft.wicket?.dismissedPlayerId)
                         .map((id) => (
                           <option key={id} value={id}>
-                            {playerMap.get(id)?.name || id}
+                            {formatPlayerDisplayName(
+                              playerMap.get(id)?.name || id,
+                              id,
+                              match,
+                              eligibleRosters.priorBowledCount
+                            )}
                           </option>
                         ))}
                     </select>

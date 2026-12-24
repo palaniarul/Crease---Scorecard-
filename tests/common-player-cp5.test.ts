@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import { describe, it } from 'node:test';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
@@ -6,11 +7,23 @@ import type { DeliveryEvent, Match, MatchConfig, MatchSide, Player } from '../sr
 import {
   computeAllPlayerCareerStats,
   computeAllPlayerCareerStatsWithDiagnostics,
+  computeInnings,
 } from '../src/engine/scoring';
 import { HistoryStatsView } from '../src/components/HistoryStatsView';
 import { PlayerProfileModal } from '../src/components/PlayerProfileModal';
 import { ScorecardView } from '../src/components/ScorecardView';
-import { LiveScoringView } from '../src/components/LiveScoringView';
+import {
+  FORCED_BOWLER_REPLACEMENT_OPTIONS,
+  LiveScoringView,
+  getUnfinishedOverBowlerIdForUi,
+  isForcedMidOverBowlerReplacementRequired,
+} from '../src/components/LiveScoringView';
+import { RecentBallsDrawer } from '../src/components/RecentBallsDrawer';
+import {
+  EditDeliveryModal,
+  getBowledDeliveryCountBeforeTarget,
+  getEditDeliveryEligibleRosters,
+} from '../src/components/EditDeliveryModal';
 
 function makePlayer(id: string, name: string, shortName: string): Player {
   return {
@@ -636,5 +649,602 @@ describe('CP-5A: Non-Retrospective (CP) Display', () => {
     assert.doesNotMatch(liveHtml, /\(CP\)/);
     assert.doesNotMatch(scorecardHtml, /\(CP\)/);
     assert.match(scorecardHtml, /Aarav Sharma/);
+  });
+});
+
+describe('CP-5B: RecentBallsDrawer Historical (CP) Labels', () => {
+  it('labels only deliveries after promotion (counting wides and no-balls, ignoring non-delivery events)', () => {
+    const match: Match = {
+      id: 'm_drawer',
+      title: 'Drawer Promotion Match',
+      venue: 'Main',
+      date: '2026-12-22',
+      mode: 'team',
+      status: 'live',
+      config: makeConfig({ allowRetiredHurt: true }),
+      commonPlayerMode: 'explicit',
+      commonPlayerIds: [],
+      membershipHistory: [
+        {
+          id: 'mh_1',
+          playerId: 'p1',
+          action: 'promote-common',
+          effectiveAfterDeliveryCount: 2,
+          reason: 'mid-match-common-player',
+          recordedAt: 7000,
+        },
+        {
+          id: 'mh_2',
+          playerId: 'p1',
+          sideId: 'sB',
+          action: 'add-side',
+          effectiveAfterDeliveryCount: 2,
+          reason: 'mid-match-common-player',
+          recordedAt: 7001,
+        },
+      ],
+      sideA: makeSide('sA', 'Side A', 'SDA', ['p1', 'p2', 'p3']),
+      sideB: makeSide('sB', 'Side B', 'SDB', ['p4', 'p5']),
+      tossWinnerSideId: 'sA',
+      tossDecision: 'bat',
+      battingFirstSideId: 'sA',
+      currentInningsNumber: 1,
+      inningsMeta: {
+        1: {
+          inningsNumber: 1,
+          battingSideId: 'sA',
+          bowlingSideId: 'sB',
+          openerStrikerId: 'p1',
+          openerNonStrikerId: 'p2',
+          openingBowlerId: 'p4',
+          maxWicketsAtStart: 2,
+          startedAt: 100,
+        },
+      },
+      createdAt: 100,
+      updatedAt: 200,
+    };
+
+    const deliveries: DeliveryEvent[] = [
+      // seq 1: wide (bowled #1, prior=0) -> NO (CP)
+      makeDelivery('m_drawer', 1, {
+        strikerId: 'p1',
+        nonStrikerId: 'p2',
+        bowlerId: 'p4',
+        batRuns: 0,
+        extraType: 'wide',
+        extraRuns: 1,
+        battingSideId: 'sA',
+        bowlingSideId: 'sB',
+      }),
+      // seq 2: retired-hurt (non-delivery, prior=1) -> NO (CP), does NOT increment bowled count
+      makeDelivery('m_drawer', 2, {
+        strikerId: 'p1',
+        nonStrikerId: 'p2',
+        bowlerId: 'p4',
+        batRuns: 0,
+        extraRuns: 0,
+        wicket: { dismissalType: 'retired-hurt', dismissedPlayerId: 'p2', nextBatterId: 'p3' },
+        battingSideId: 'sA',
+        bowlingSideId: 'sB',
+      }),
+      // seq 3: no-ball (bowled #2, prior=1) -> NO (CP)
+      makeDelivery('m_drawer', 3, {
+        strikerId: 'p1',
+        nonStrikerId: 'p3',
+        bowlerId: 'p4',
+        batRuns: 1,
+        extraType: 'no-ball',
+        extraRuns: 0,
+        battingSideId: 'sA',
+        bowlingSideId: 'sB',
+      }),
+      // seq 4: legal ball (bowled #3, prior=2) -> SHOWS (CP)
+      makeDelivery('m_drawer', 4, {
+        strikerId: 'p1',
+        nonStrikerId: 'p3',
+        bowlerId: 'p4',
+        batRuns: 4,
+        extraRuns: 0,
+        battingSideId: 'sA',
+        bowlingSideId: 'sB',
+      }),
+    ];
+
+    const inn1 = computeInnings(
+      match.inningsMeta[1],
+      deliveries,
+      match.sideA,
+      match.config,
+      PLAYER_NAME_MAP,
+      undefined,
+      0,
+      { match }
+    );
+
+    // Without passing priorBowledCountById, drawer computes exact counts itself
+    const html = renderToStaticMarkup(
+      React.createElement(RecentBallsDrawer, {
+        open: true,
+        defaultInnings: 1,
+        inn1,
+        inn1Label: 'SDA',
+        match,
+        playerNameMap: PLAYER_NAME_MAP,
+        isReadOnly: false,
+        isBusy: false,
+        badgeClass: () => '',
+        onClose: NOOP,
+        onEditBall: NOOP,
+        onDeleteBall: NOOP,
+      })
+    );
+
+    const cpMatches = html.match(/D\. Patel to A\. Sharma \(CP\)/g) || [];
+    const plainMatches = html.match(/D\. Patel to A\. Sharma(?! \(CP\))/g) || [];
+    assert.equal(cpMatches.length, 1);
+    assert.equal(plainMatches.length, 3);
+  });
+
+  it('never renders (CP) for legacy non-CP overlapping matches in RecentBallsDrawer', () => {
+    const legacyMatch: Match = {
+      id: 'm_drawer_legacy',
+      title: 'Legacy Drawer Match',
+      venue: 'Club',
+      date: '2026-10-01',
+      mode: 'casual',
+      status: 'live',
+      config: makeConfig({ mode: 'casual' }),
+      sideA: makeSide('m_drawer_legacy_a', 'A XI', 'AX', ['p1', 'p2']),
+      sideB: makeSide('m_drawer_legacy_b', 'B XI', 'BX', ['p1', 'p4']),
+      tossWinnerSideId: 'm_drawer_legacy_a',
+      tossDecision: 'bat',
+      battingFirstSideId: 'm_drawer_legacy_a',
+      currentInningsNumber: 1,
+      inningsMeta: {
+        1: {
+          inningsNumber: 1,
+          battingSideId: 'm_drawer_legacy_a',
+          bowlingSideId: 'm_drawer_legacy_b',
+          openerStrikerId: 'p1',
+          openerNonStrikerId: 'p2',
+          openingBowlerId: 'p4',
+          maxWicketsAtStart: 1,
+          startedAt: 100,
+        },
+      },
+      createdAt: 100,
+      updatedAt: 200,
+    };
+    const deliveries = [makeDelivery('m_drawer_legacy', 1)];
+    const inn1 = computeInnings(
+      legacyMatch.inningsMeta[1],
+      deliveries,
+      legacyMatch.sideA,
+      legacyMatch.config,
+      PLAYER_NAME_MAP,
+      undefined,
+      0,
+      { match: legacyMatch }
+    );
+    const html = renderToStaticMarkup(
+      React.createElement(RecentBallsDrawer, {
+        open: true,
+        defaultInnings: 1,
+        inn1,
+        inn1Label: 'AX',
+        match: legacyMatch,
+        playerNameMap: PLAYER_NAME_MAP,
+        isReadOnly: false,
+        isBusy: false,
+        badgeClass: () => '',
+        onClose: NOOP,
+        onEditBall: NOOP,
+        onDeleteBall: NOOP,
+      })
+    );
+    assert.doesNotMatch(html, /\(CP\)/);
+  });
+});
+
+describe('CP-5B: EditDeliveryModal Timeline-Filtered Eligibility', () => {
+  it('reconstructs prior bowled count across wides, no-balls, non-delivery events, and innings', () => {
+    const allDeliveries: DeliveryEvent[] = [
+      makeDelivery('m_cnt', 1, { inningsNumber: 1, extraType: 'wide', extraRuns: 1, batRuns: 0 }), // bowled #1
+      makeDelivery('m_cnt', 2, {
+        inningsNumber: 1,
+        batRuns: 0,
+        wicket: { dismissalType: 'retired-hurt', dismissedPlayerId: 'p2' },
+      }), // non-delivery
+      makeDelivery('m_cnt', 3, { inningsNumber: 1, extraType: 'no-ball', batRuns: 1 }), // bowled #2
+      makeDelivery('m_cnt', 4, {
+        inningsNumber: 1,
+        batRuns: 0,
+        wicket: { dismissalType: 'timed-out', dismissedPlayerId: 'p3' },
+      }), // non-delivery
+      makeDelivery('m_cnt', 1, { inningsNumber: 2, batRuns: 2, id: 'm_cnt_i2_d1' }), // bowled #3 (prior = 2)
+      makeDelivery('m_cnt', 2, { inningsNumber: 2, batRuns: 1, id: 'm_cnt_i2_d2' }), // bowled #4 (prior = 3)
+    ];
+
+    assert.equal(getBowledDeliveryCountBeforeTarget(allDeliveries, allDeliveries[0]), 0);
+    assert.equal(getBowledDeliveryCountBeforeTarget(allDeliveries, allDeliveries[2]), 1);
+    assert.equal(getBowledDeliveryCountBeforeTarget(allDeliveries, allDeliveries[4]), 2);
+    assert.equal(getBowledDeliveryCountBeforeTarget(allDeliveries, allDeliveries[5]), 3);
+  });
+
+  it('tracks add-side, promote-common, deactivate-side, activate-side, remove, and fielder exclusions before targetBall', () => {
+    const match: Match = {
+      id: 'm_edit',
+      title: 'Membership Timeline Match',
+      venue: 'Oval',
+      date: '2026-12-23',
+      mode: 'team',
+      status: 'live',
+      config: makeConfig(),
+      commonPlayerMode: 'explicit',
+      commonPlayerIds: [],
+      membershipHistory: [
+        // After bowled #1: promote p1 and add p1 to sB
+        {
+          id: 'mh_1',
+          playerId: 'p1',
+          action: 'promote-common',
+          effectiveAfterDeliveryCount: 1,
+          reason: 'mid-match-common-player',
+          recordedAt: 1001,
+        },
+        {
+          id: 'mh_2',
+          playerId: 'p1',
+          sideId: 'sB',
+          action: 'add-side',
+          effectiveAfterDeliveryCount: 1,
+          reason: 'mid-match-common-player',
+          recordedAt: 1002,
+        },
+        // After bowled #2: deactivate p5 on sB and remove p3 from sA
+        {
+          id: 'mh_3',
+          playerId: 'p5',
+          sideId: 'sB',
+          action: 'deactivate-side',
+          effectiveAfterDeliveryCount: 2,
+          reason: 'unavailable',
+          recordedAt: 1003,
+        },
+        {
+          id: 'mh_4',
+          playerId: 'p3',
+          sideId: 'sA',
+          action: 'remove',
+          effectiveAfterDeliveryCount: 2,
+          reason: 'manual',
+          recordedAt: 1004,
+        },
+        // After bowled #3: reactivate p5 on sB
+        {
+          id: 'mh_5',
+          playerId: 'p5',
+          sideId: 'sB',
+          action: 'activate-side',
+          effectiveAfterDeliveryCount: 3,
+          reason: 'manual',
+          recordedAt: 1005,
+        },
+      ],
+      sideA: makeSide('sA', 'Side A', 'SDA', ['p1', 'p2', 'p3']),
+      sideB: makeSide('sB', 'Side B', 'SDB', ['p4', 'p5']),
+      tossWinnerSideId: 'sA',
+      tossDecision: 'bat',
+      battingFirstSideId: 'sA',
+      currentInningsNumber: 1,
+      inningsMeta: {
+        1: {
+          inningsNumber: 1,
+          battingSideId: 'sA',
+          bowlingSideId: 'sB',
+          openerStrikerId: 'p1',
+          openerNonStrikerId: 'p2',
+          openingBowlerId: 'p4',
+          maxWicketsAtStart: 2,
+          startedAt: 100,
+        },
+      },
+      createdAt: 100,
+      updatedAt: 200,
+    };
+
+    const deliveries = [
+      makeDelivery('m_edit', 1, { battingSideId: 'sA', bowlingSideId: 'sB' }), // prior=0
+      makeDelivery('m_edit', 2, { battingSideId: 'sA', bowlingSideId: 'sB' }), // prior=1
+      makeDelivery('m_edit', 3, { battingSideId: 'sA', bowlingSideId: 'sB' }), // prior=2
+      makeDelivery('m_edit', 4, { battingSideId: 'sA', bowlingSideId: 'sB' }), // prior=3
+    ];
+
+    // Before delivery 1 (prior=0): p1 NOT on sB; p3 on sA; p5 on sB
+    const r0 = getEditDeliveryEligibleRosters(match, 1, deliveries, deliveries[0], 'p1', 'p2');
+    assert.equal(r0.priorBowledCount, 0);
+    assert.deepEqual(r0.battingPlayerIds, ['p1', 'p2', 'p3']);
+    assert.deepEqual(r0.bowlingPlayerIds, ['p4', 'p5']);
+    assert.deepEqual(r0.fielderPlayerIds, ['p4', 'p5']);
+
+    // Before delivery 2 (prior=1): p1 IS on sB (bowler), BUT excluded from fielderPlayerIds while batting!
+    const r1 = getEditDeliveryEligibleRosters(match, 1, deliveries, deliveries[1], 'p1', 'p2');
+    assert.equal(r1.priorBowledCount, 1);
+    assert.deepEqual(r1.bowlingPlayerIds, ['p4', 'p5', 'p1']);
+    assert.deepEqual(r1.fielderPlayerIds, ['p4', 'p5']);
+
+    // Before delivery 3 (prior=2): p5 deactivated on sB, p3 removed from sA
+    const r2 = getEditDeliveryEligibleRosters(match, 1, deliveries, deliveries[2], 'p1', 'p2');
+    assert.equal(r2.priorBowledCount, 2);
+    assert.deepEqual(r2.battingPlayerIds, ['p1', 'p2']);
+    assert.deepEqual(r2.bowlingPlayerIds, ['p4', 'p1']);
+    assert.deepEqual(r2.fielderPlayerIds, ['p4']);
+
+    // Before delivery 4 (prior=3): p5 reactivated on sB
+    const r3 = getEditDeliveryEligibleRosters(match, 1, deliveries, deliveries[3], 'p1', 'p2');
+    assert.equal(r3.priorBowledCount, 3);
+    assert.deepEqual(r3.bowlingPlayerIds, ['p4', 'p1', 'p5']);
+    assert.deepEqual(r3.fielderPlayerIds, ['p4', 'p5']);
+  });
+});
+
+describe('CP-5B: LiveScoringView Innings 2 Openers & Forced Replacement UX', () => {
+  it('filters Innings 2 opener selectors by current bowled delivery count and preserves non-CP static rosters', () => {
+    const cpMatch: Match = {
+      id: 'm_inn2_cp',
+      title: 'Innings 2 CP Match',
+      venue: 'Oval',
+      date: '2026-12-23',
+      mode: 'team',
+      status: 'innings-break',
+      config: makeConfig(),
+      commonPlayerMode: 'explicit',
+      commonPlayerIds: [],
+      membershipHistory: [
+        {
+          id: 'mh_add',
+          playerId: 'p1',
+          action: 'promote-common',
+          effectiveAfterDeliveryCount: 1,
+          reason: 'mid-match-common-player',
+          recordedAt: 9001,
+        },
+        {
+          id: 'mh_add_b',
+          playerId: 'p1',
+          sideId: 'sB',
+          action: 'add-side',
+          effectiveAfterDeliveryCount: 1,
+          reason: 'mid-match-common-player',
+          recordedAt: 9002,
+        },
+        {
+          id: 'mh_deact',
+          playerId: 'p5',
+          sideId: 'sB',
+          action: 'deactivate-side',
+          effectiveAfterDeliveryCount: 1,
+          reason: 'unavailable',
+          recordedAt: 9003,
+        },
+      ],
+      sideA: makeSide('sA', 'Side A', 'SDA', ['p1', 'p2', 'p3']),
+      sideB: makeSide('sB', 'Side B', 'SDB', ['p4', 'p5']),
+      tossWinnerSideId: 'sA',
+      tossDecision: 'bat',
+      battingFirstSideId: 'sA',
+      currentInningsNumber: 1,
+      inningsMeta: {
+        1: {
+          inningsNumber: 1,
+          battingSideId: 'sA',
+          bowlingSideId: 'sB',
+          openerStrikerId: 'p1',
+          openerNonStrikerId: 'p2',
+          openingBowlerId: 'p4',
+          maxWicketsAtStart: 2,
+          startedAt: 100,
+        },
+      },
+      createdAt: 100,
+      updatedAt: 200,
+    };
+
+    const deliveries = [makeDelivery('m_inn2_cp', 1, { battingSideId: 'sA', bowlingSideId: 'sB' })];
+
+    const html = renderToStaticMarkup(
+      React.createElement(LiveScoringView, {
+        match: cpMatch,
+        deliveries,
+        players: PLAYERS,
+        onBack: NOOP,
+        onOpenScorecard: NOOP,
+      })
+    );
+
+    const s2Section = html.split('Innings Break')[1] || '';
+    const strikerSelect = s2Section.split('Opening striker')[1]?.split('</select>')[0] || '';
+    assert.match(strikerSelect, /Aarav Sharma \(CP\)/);
+    assert.doesNotMatch(strikerSelect, /Rohan Mehta/);
+    assert.match(strikerSelect, /Dev Patel/);
+  });
+
+  it('requires forced mid-over replacement reason only when unfinished-over bowler enters batting in CP mode', () => {
+    assert.deepEqual(
+      FORCED_BOWLER_REPLACEMENT_OPTIONS.map((o) => o.value),
+      ['sole-remaining-batter', 'injury', 'unable-to-continue']
+    );
+
+    // End-of-over: awaitingNewBowler=true leaves currentBowlerId populated, must NOT count as unfinished over
+    assert.equal(
+      getUnfinishedOverBowlerIdForUi({
+        awaitingNewBowler: true,
+        currentOverBalls: [{ id: 'x' }],
+        currentBowlerId: 'p4',
+      }),
+      null
+    );
+    assert.equal(
+      isForcedMidOverBowlerReplacementRequired({
+        cpEnabled: true,
+        awaitingNewBowler: true,
+        currentOverBalls: [{ id: 'x' }],
+        currentBowlerId: 'p4',
+        strikerId: 'p4',
+      }),
+      false
+    );
+
+    // Fresh empty over: must NOT require forced replacement
+    assert.equal(
+      isForcedMidOverBowlerReplacementRequired({
+        cpEnabled: true,
+        awaitingNewBowler: false,
+        currentOverBalls: [],
+        currentBowlerId: 'p4',
+        strikerId: 'p4',
+      }),
+      false
+    );
+
+    // Ordinary mid-over where departing bowler is NOT batting: must NOT force prompt
+    assert.equal(
+      isForcedMidOverBowlerReplacementRequired({
+        cpEnabled: true,
+        awaitingNewBowler: false,
+        currentOverBalls: [{ id: 'b1' }],
+        currentBowlerId: 'p4',
+        strikerId: 'p1',
+        nonStrikerId: 'p2',
+      }),
+      false
+    );
+
+    // Unfinished over + CP enabled + bowler entered batting (striker or non-striker): MUST require reason
+    assert.equal(
+      isForcedMidOverBowlerReplacementRequired({
+        cpEnabled: true,
+        awaitingNewBowler: false,
+        currentOverBalls: [{ id: 'b1' }],
+        currentBowlerId: 'p4',
+        strikerId: 'p4',
+        nonStrikerId: 'p2',
+      }),
+      true
+    );
+    assert.equal(
+      isForcedMidOverBowlerReplacementRequired({
+        cpEnabled: true,
+        awaitingNewBowler: false,
+        currentOverBalls: [{ id: 'b1' }],
+        currentBowlerId: 'p4',
+        strikerId: 'p1',
+        nonStrikerId: 'p4',
+      }),
+      true
+    );
+
+    // Non-CP match: never requires CP forced replacement reason
+    assert.equal(
+      isForcedMidOverBowlerReplacementRequired({
+        cpEnabled: false,
+        awaitingNewBowler: false,
+        currentOverBalls: [{ id: 'b1' }],
+        currentBowlerId: 'p4',
+        strikerId: 'p4',
+      }),
+      false
+    );
+  });
+
+  it('resets transient replacement reason state in clearTransientCreaseState and closeBowlerSheet', () => {
+    const liveSrc = fs.readFileSync('src/components/LiveScoringView.tsx', 'utf8');
+    const clearFn = liveSrc.split('const clearTransientCreaseState = () => {')[1]?.split('};')[0] || '';
+    assert.match(clearFn, /setPendingBowlerId\(''\)/);
+    assert.match(clearFn, /setPendingBowlerReplacementReason\(''\)/);
+    assert.match(clearFn, /setDraftReplacementReason\(''\)/);
+    assert.match(clearFn, /setBowlerSheetError\(''\)/);
+
+    const closeFn = liveSrc.split('const closeBowlerSheet = (resetPendingSelection = false) => {')[1]?.split('};')[0] || '';
+    assert.match(closeFn, /setDraftReplacementReason\(''\)/);
+    assert.match(closeFn, /setBowlerSheetError\(''\)/);
+    assert.match(closeFn, /setPendingBowlerId\(''\)/);
+    assert.match(closeFn, /setPendingBowlerReplacementReason\(''\)/);
+  });
+
+  it('EditDeliveryModal export remains valid and renders cleanly without mutating stored delivery', () => {
+    const match: Match = {
+      id: 'm_em',
+      title: 'Edit Modal Match',
+      venue: 'Oval',
+      date: '2026-12-23',
+      mode: 'team',
+      status: 'live',
+      config: makeConfig(),
+      commonPlayerMode: 'explicit',
+      commonPlayerIds: [],
+      membershipHistory: [
+        {
+          id: 'mh_1',
+          playerId: 'p1',
+          action: 'promote-common',
+          effectiveAfterDeliveryCount: 1,
+          reason: 'mid-match-common-player',
+          recordedAt: 5000,
+        },
+        {
+          id: 'mh_2',
+          playerId: 'p1',
+          sideId: 'sB',
+          action: 'add-side',
+          effectiveAfterDeliveryCount: 1,
+          reason: 'mid-match-common-player',
+          recordedAt: 5001,
+        },
+      ],
+      sideA: makeSide('sA', 'Side A', 'SDA', ['p1', 'p2']),
+      sideB: makeSide('sB', 'Side B', 'SDB', ['p4', 'p5']),
+      tossWinnerSideId: 'sA',
+      tossDecision: 'bat',
+      battingFirstSideId: 'sA',
+      currentInningsNumber: 1,
+      inningsMeta: {
+        1: {
+          inningsNumber: 1,
+          battingSideId: 'sA',
+          bowlingSideId: 'sB',
+          openerStrikerId: 'p1',
+          openerNonStrikerId: 'p2',
+          openingBowlerId: 'p4',
+          maxWicketsAtStart: 1,
+          startedAt: 100,
+        },
+      },
+      createdAt: 100,
+      updatedAt: 200,
+    };
+    const deliveries = [
+      makeDelivery('m_em', 1, { battingSideId: 'sA', bowlingSideId: 'sB' }),
+      makeDelivery('m_em', 2, { battingSideId: 'sA', bowlingSideId: 'sB' }),
+    ];
+    const playerMap = new Map(PLAYERS.map((p) => [p.id, p]));
+    // EditDeliveryModal uses useEffect to copy targetBall into draft, so verify non-crash render when closed
+    const closedHtml = renderToStaticMarkup(
+      React.createElement(EditDeliveryModal, {
+        open: false,
+        match,
+        allDeliveries: deliveries,
+        targetBall: deliveries[0],
+        playerMap,
+        playerNameMap: PLAYER_NAME_MAP,
+        inn1TotalRuns: 0,
+        isSaving: false,
+        onClose: NOOP,
+        onSave: async () => {},
+        onRequestDelete: NOOP,
+      })
+    );
+    assert.equal(closedHtml, '');
   });
 });

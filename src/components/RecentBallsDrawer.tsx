@@ -1,6 +1,8 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { Pencil, Trash2, X } from 'lucide-react';
-import type { ComputedInnings, DeliveryEvent } from '../types/cricket';
+import type { ComputedInnings, DeliveryEvent, Match } from '../types/cricket';
+import { isNonDeliveryMatchEvent } from '../engine/scoring';
+import { formatPlayerDisplayName } from '../engine/commonPlayer';
 import { getDeliveryDismissalDisplay } from '../utils/scoringUi';
 
 interface RecentBallsDrawerProps {
@@ -10,6 +12,8 @@ interface RecentBallsDrawerProps {
   inn2?: ComputedInnings;
   inn1Label: string;
   inn2Label?: string;
+  match?: Match;
+  priorBowledCountById?: Map<string, number>;
   playerNameMap: Record<string, string>;
   isReadOnly: boolean;
   isBusy: boolean;
@@ -26,6 +30,8 @@ export const RecentBallsDrawer: React.FC<RecentBallsDrawerProps> = ({
   inn2,
   inn1Label,
   inn2Label,
+  match,
+  priorBowledCountById,
   playerNameMap,
   isReadOnly,
   isBusy,
@@ -58,6 +64,30 @@ export const RecentBallsDrawer: React.FC<RecentBallsDrawerProps> = ({
         : activeData.deliveries.filter((d) => d.overNumber === selectedOver);
     return [...filtered].reverse();
   }, [activeData.deliveries, selectedOver]);
+
+  const effectivePriorBowledCountById = useMemo(() => {
+    if (priorBowledCountById) return priorBowledCountById;
+    if (!match) return undefined;
+    const allEvents = [
+      ...inn1.deliveries.map((d) => d.event),
+      ...(inn2 ? inn2.deliveries.map((d) => d.event) : []),
+    ].sort(
+      (a, b) =>
+        a.inningsNumber - b.inningsNumber ||
+        a.sequence - b.sequence ||
+        a.timestamp - b.timestamp ||
+        a.id.localeCompare(b.id)
+    );
+    const map = new Map<string, number>();
+    let bowled = 0;
+    for (const ev of allEvents) {
+      map.set(ev.id, bowled);
+      if (!isNonDeliveryMatchEvent(ev)) {
+        bowled += 1;
+      }
+    }
+    return map;
+  }, [priorBowledCountById, match, inn1.deliveries, inn2]);
 
   if (!open) return null;
 
@@ -207,8 +237,25 @@ export const RecentBallsDrawer: React.FC<RecentBallsDrawerProps> = ({
 
                     <div className="min-w-0 flex-1">
                       <div className="text-xs font-medium text-[#111815] dark:text-[#F1F5F3] truncate">
-                        {playerNameMap[d.event.bowlerId] || 'Bowler'} to{' '}
-                        {playerNameMap[d.event.strikerId] || 'Batter'}
+                        {(() => {
+                          const rawBowler = playerNameMap[d.event.bowlerId] || 'Bowler';
+                          const rawStriker = playerNameMap[d.event.strikerId] || 'Batter';
+                          if (!match) {
+                            return `${rawBowler} to ${rawStriker}`;
+                          }
+                          const priorCount = effectivePriorBowledCountById?.get(d.event.id);
+                          return `${formatPlayerDisplayName(
+                            rawBowler,
+                            d.event.bowlerId,
+                            match,
+                            priorCount
+                          )} to ${formatPlayerDisplayName(
+                            rawStriker,
+                            d.event.strikerId,
+                            match,
+                            priorCount
+                          )}`;
+                        })()}
                       </div>
                       {display.label && (
                         <div

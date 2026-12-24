@@ -10,6 +10,7 @@ import {
   X,
 } from 'lucide-react';
 import type {
+  BowlerReplacementReason,
   DeliveryEvent,
   DismissalType,
   ExtraType,
@@ -23,11 +24,18 @@ import {
   getEffectiveMatchConfig,
   getExternalFieldingPenaltyRuns,
   getMatchSidesForInnings,
+  isLegalDelivery,
   isMatchRulesLocked,
   isNonDeliveryMatchEvent,
   reconstructInningsDeliveries,
 } from '../engine/scoring';
-import { countBowledDeliveries, formatPlayerDisplayName } from '../engine/commonPlayer';
+import {
+  countBowledDeliveries,
+  formatPlayerDisplayName,
+  getBowlerLegalBallsForSide,
+  getEligibleRosterForSideAtDeliveryCount,
+  isCommonPlayerEnabled,
+} from '../engine/commonPlayer';
 import {
   db,
   getDatabaseErrorMessage,
@@ -65,6 +73,46 @@ import { ConfirmModal } from './ConfirmModal';
 import { EditDeliveryModal } from './EditDeliveryModal';
 import { MatchRulesEditor } from './MatchRulesEditor';
 import { RecentBallsDrawer } from './RecentBallsDrawer';
+
+type ForcedBowlerReplacementReason = Extract<
+  BowlerReplacementReason,
+  'sole-remaining-batter' | 'injury' | 'unable-to-continue'
+>;
+
+export const FORCED_BOWLER_REPLACEMENT_OPTIONS: ReadonlyArray<{
+  value: ForcedBowlerReplacementReason;
+  label: string;
+}> = [
+  { value: 'sole-remaining-batter', label: 'Sole remaining batter' },
+  { value: 'injury', label: 'Injury' },
+  { value: 'unable-to-continue', label: 'Unable to continue' },
+];
+
+export function getUnfinishedOverBowlerIdForUi(innings: {
+  awaitingNewBowler: boolean;
+  currentOverBalls: readonly unknown[];
+  currentBowlerId: string | null | undefined;
+}): string | null {
+  return !innings.awaitingNewBowler && innings.currentOverBalls.length > 0
+    ? innings.currentBowlerId || null
+    : null;
+}
+
+export function isForcedMidOverBowlerReplacementRequired(params: {
+  cpEnabled: boolean;
+  awaitingNewBowler: boolean;
+  currentOverBalls: readonly unknown[];
+  currentBowlerId: string | null | undefined;
+  strikerId?: string | null;
+  nonStrikerId?: string | null;
+}): boolean {
+  if (!params.cpEnabled) return false;
+  const unfinishedBowlerId = getUnfinishedOverBowlerIdForUi(params);
+  if (!unfinishedBowlerId) return false;
+  return (
+    params.strikerId === unfinishedBowlerId || params.nonStrikerId === unfinishedBowlerId
+  );
+}
 
 interface LiveScoringViewProps {
   match: Match;
@@ -134,6 +182,13 @@ export const LiveScoringView: React.FC<LiveScoringViewProps> = ({
   const [manualSwapForSeq, setManualSwapForSeq] = useState<number | null>(null);
   const [pendingBatterId, setPendingBatterId] = useState<string>('');
   const [pendingBowlerId, setPendingBowlerId] = useState<string>('');
+  const [pendingBowlerReplacementReason, setPendingBowlerReplacementReason] = useState<
+    ForcedBowlerReplacementReason | ''
+  >('');
+  const [draftReplacementReason, setDraftReplacementReason] = useState<
+    ForcedBowlerReplacementReason | ''
+  >('');
+  const [bowlerSheetError, setBowlerSheetError] = useState('');
 
   // Sheets & modals
   const [extraSheetType, setExtraSheetType] = useState<ExtraType | null>(null);
@@ -185,7 +240,7 @@ export const LiveScoringView: React.FC<LiveScoringViewProps> = ({
   );
   const maxSquadCount = Math.max(match.sideA.playerIds.length, match.sideB.playerIds.length, 1);
 
-  const { currentBowledCount, priorBowledCountById } = useMemo(() => {
+  const { orderedMatchDeliveries, currentBowledCount, priorBowledCountById } = useMemo(() => {
     const ordered = [...deliveries].sort(
       (a, b) =>
         a.inningsNumber - b.inningsNumber ||
@@ -202,10 +257,49 @@ export const LiveScoringView: React.FC<LiveScoringViewProps> = ({
       }
     }
     return {
+      orderedMatchDeliveries: ordered,
       currentBowledCount: countBowledDeliveries(ordered, isNonDeliveryMatchEvent),
       priorBowledCountById: map,
     };
   }, [deliveries]);
+
+  const cpEnabled = isCommonPlayerEnabled(match);
+
+  const inn2EligibleBattingIds = useMemo(
+    () =>
+      cpEnabled
+        ? getEligibleRosterForSideAtDeliveryCount(
+            match,
+            inn2Sides.battingSide.id,
+            currentBowledCount
+          )
+        : inn2Sides.battingSide.playerIds,
+    [cpEnabled, match, inn2Sides.battingSide.id, inn2Sides.battingSide.playerIds, currentBowledCount]
+  );
+
+  const inn2EligibleBowlingIds = useMemo(
+    () =>
+      cpEnabled
+        ? getEligibleRosterForSideAtDeliveryCount(
+            match,
+            inn2Sides.bowlingSide.id,
+            currentBowledCount
+          )
+        : inn2Sides.bowlingSide.playerIds,
+    [cpEnabled, match, inn2Sides.bowlingSide.id, inn2Sides.bowlingSide.playerIds, currentBowledCount]
+  );
+
+  const activeEligibleBowlingIds = useMemo(
+    () =>
+      cpEnabled
+        ? getEligibleRosterForSideAtDeliveryCount(
+            match,
+            activeSides.bowlingSide.id,
+            currentBowledCount
+          )
+        : activeSides.bowlingSide.playerIds,
+    [cpEnabled, match, activeSides.bowlingSide.id, activeSides.bowlingSide.playerIds, currentBowledCount]
+  );
 
   const isAbandoned = !isMatchWritable(match.status);
   const hasSecondInnings = Boolean(match.inningsMeta[2]);
@@ -234,8 +328,8 @@ export const LiveScoringView: React.FC<LiveScoringViewProps> = ({
           setS2Bowler(rolledBackDraft.bowlerId);
         } else {
           const defaults = getInitialInningsBreakSelection(
-            inn2Sides.battingSide.playerIds,
-            inn2Sides.bowlingSide.playerIds
+            inn2EligibleBattingIds,
+            inn2EligibleBowlingIds
           );
           setS2Striker(defaults.strikerId);
           setS2NonStriker(defaults.nonStrikerId);
@@ -249,8 +343,8 @@ export const LiveScoringView: React.FC<LiveScoringViewProps> = ({
     match.id,
     match.status,
     hasSecondInnings,
-    inn2Sides.battingSide.playerIds,
-    inn2Sides.bowlingSide.playerIds,
+    inn2EligibleBattingIds,
+    inn2EligibleBowlingIds,
   ]);
 
   // Derive effective striker/non-striker/bowler right now
@@ -273,6 +367,23 @@ export const LiveScoringView: React.FC<LiveScoringViewProps> = ({
   }
 
   const effBowlerId = pendingBowlerId || activeInnings.currentBowlerId || '';
+  const unfinishedOverBowlerId = getUnfinishedOverBowlerIdForUi(activeInnings);
+  const requiresForcedReplacementReason = isForcedMidOverBowlerReplacementRequired({
+    cpEnabled,
+    awaitingNewBowler: activeInnings.awaitingNewBowler,
+    currentOverBalls: activeInnings.currentOverBalls,
+    currentBowlerId: activeInnings.currentBowlerId,
+    strikerId: effStrikerId,
+    nonStrikerId: effNonStrikerId,
+  });
+  const eligibleFielderIds = useMemo(() => {
+    if (!cpEnabled) return activeEligibleBowlingIds;
+    const excluded = new Set<string>();
+    if (effStrikerId) excluded.add(effStrikerId);
+    if (effNonStrikerId) excluded.add(effNonStrikerId);
+    if (wicketNextBatterId) excluded.add(wicketNextBatterId);
+    return activeEligibleBowlingIds.filter((id) => !excluded.has(id));
+  }, [cpEnabled, activeEligibleBowlingIds, effStrikerId, effNonStrikerId, wicketNextBatterId]);
   const needsBatterSelection =
     !activeInnings.isComplete &&
     ((activeInnings.awaitingNewBatter && !pendingBatterId) ||
@@ -283,6 +394,16 @@ export const LiveScoringView: React.FC<LiveScoringViewProps> = ({
   const strikerStats = activeInnings.battingStats.find((b) => b.playerId === effStrikerId);
   const nonStrikerStats = activeInnings.battingStats.find((b) => b.playerId === effNonStrikerId);
   const bowlerStats = activeInnings.bowlingStats.find((b) => b.playerId === effBowlerId);
+
+  const closeBowlerSheet = (resetPendingSelection = false) => {
+    setDraftReplacementReason('');
+    setBowlerSheetError('');
+    if (resetPendingSelection) {
+      setPendingBowlerId('');
+      setPendingBowlerReplacementReason('');
+    }
+    setBowlerSheetOpen(false);
+  };
 
   const flashNotice = (msg: string, type: 'info' | 'error' = 'info') => {
     if (noticeTimerRef.current !== null) {
@@ -349,6 +470,23 @@ export const LiveScoringView: React.FC<LiveScoringViewProps> = ({
 
     const manualIncomingBatterId =
       activeInnings.awaitingNewBatter && pendingBatterId ? pendingBatterId : undefined;
+    const isMidOverReplacementSubmission = Boolean(
+      unfinishedOverBowlerId && effBowlerId && effBowlerId !== unfinishedOverBowlerId
+    );
+    const isRetirementOnlySubmission = Boolean(
+      partial.wicket && isNonDeliveryMatchEvent({ wicket: partial.wicket } as DeliveryEvent)
+    );
+    if (
+      !isRetirementOnlySubmission &&
+      requiresForcedReplacementReason &&
+      isMidOverReplacementSubmission &&
+      !pendingBowlerReplacementReason
+    ) {
+      setBowlerSheetError('Select a forced replacement reason before continuing.');
+      setBowlerSheetOpen(true);
+      flashNotice('Select a replacement bowler and reason first.', 'error');
+      return 'blocked';
+    }
     const res = await runExclusiveWrite(async () => {
       return await recordDeliveryAtomically({
         matchId: match.id,
@@ -358,6 +496,10 @@ export const LiveScoringView: React.FC<LiveScoringViewProps> = ({
         bowlerId: effBowlerId,
         isSwapped,
         manualBowler: Boolean(pendingBowlerId),
+        bowlerReplacementReason:
+          isMidOverReplacementSubmission && pendingBowlerReplacementReason
+            ? pendingBowlerReplacementReason
+            : undefined,
         manualIncomingBatterId,
         manualIncomingBatterEnd: manualIncomingBatterId
           ? activeInnings.awaitingBatterEnd || 'striker'
@@ -377,6 +519,13 @@ export const LiveScoringView: React.FC<LiveScoringViewProps> = ({
       return 'blocked';
     }
     if (res.value.status === 'rule-blocked' || res.value.status === 'validation-blocked') {
+      if (
+        res.value.error.includes('bowlerReplacementReason') ||
+        res.value.error.includes('Forced mid-over bowler replacement')
+      ) {
+        setBowlerSheetError(res.value.error);
+        setBowlerSheetOpen(true);
+      }
       flashNotice(res.value.error, 'error');
       return 'blocked';
     }
@@ -388,6 +537,9 @@ export const LiveScoringView: React.FC<LiveScoringViewProps> = ({
     setManualSwapForSeq(null);
     setPendingBatterId('');
     setPendingBowlerId('');
+    setPendingBowlerReplacementReason('');
+    setDraftReplacementReason('');
+    setBowlerSheetError('');
   };
 
   const openEditBall = (event: DeliveryEvent) => {
@@ -1732,8 +1884,15 @@ export const LiveScoringView: React.FC<LiveScoringViewProps> = ({
                     className="w-full min-h-[44px] px-3 rounded-xl bg-[#F4F6F5] dark:bg-[#0B110E] border border-[#DFE4E1] dark:border-[#23302A] text-sm"
                   >
                     <option value="">Select striker...</option>
-                    {inn2Sides.battingSide.playerIds.map((id) => (
-                      <option key={id} value={id}>{playerMap.get(id)?.name || id}</option>
+                    {inn2EligibleBattingIds.map((id) => (
+                      <option key={id} value={id}>
+                        {formatPlayerDisplayName(
+                          playerMap.get(id)?.name || id,
+                          id,
+                          match,
+                          currentBowledCount
+                        )}
+                      </option>
                     ))}
                   </select>
                 </div>
@@ -1748,10 +1907,17 @@ export const LiveScoringView: React.FC<LiveScoringViewProps> = ({
                     className="w-full min-h-[44px] px-3 rounded-xl bg-[#F4F6F5] dark:bg-[#0B110E] border border-[#DFE4E1] dark:border-[#23302A] text-sm"
                   >
                     <option value="">{match.config.lastManBatting ? 'None' : 'Select non-striker...'}</option>
-                    {inn2Sides.battingSide.playerIds
+                    {inn2EligibleBattingIds
                       .filter((id) => id !== s2Striker)
                       .map((id) => (
-                        <option key={id} value={id}>{playerMap.get(id)?.name || id}</option>
+                        <option key={id} value={id}>
+                          {formatPlayerDisplayName(
+                            playerMap.get(id)?.name || id,
+                            id,
+                            match,
+                            currentBowledCount
+                          )}
+                        </option>
                       ))}
                   </select>
                 </div>
@@ -1766,8 +1932,15 @@ export const LiveScoringView: React.FC<LiveScoringViewProps> = ({
                     className="w-full min-h-[44px] px-3 rounded-xl bg-[#F4F6F5] dark:bg-[#0B110E] border border-[#DFE4E1] dark:border-[#23302A] text-sm"
                   >
                     <option value="">Select bowler...</option>
-                    {inn2Sides.bowlingSide.playerIds.map((id) => (
-                      <option key={id} value={id}>{playerMap.get(id)?.name || id}</option>
+                    {inn2EligibleBowlingIds.map((id) => (
+                      <option key={id} value={id}>
+                        {formatPlayerDisplayName(
+                          playerMap.get(id)?.name || id,
+                          id,
+                          match,
+                          currentBowledCount
+                        )}
+                      </option>
                     ))}
                   </select>
                 </div>
@@ -2219,8 +2392,15 @@ export const LiveScoringView: React.FC<LiveScoringViewProps> = ({
                     className="w-full min-h-[44px] px-3 rounded-xl bg-[#F4F6F5] dark:bg-[#0B110E] border border-[#DFE4E1] dark:border-[#23302A] text-sm"
                   >
                     <option value="">Unspecified / substitute</option>
-                    {activeSides.bowlingSide.playerIds.map((id) => (
-                      <option key={id} value={id}>{playerMap.get(id)?.name || id}</option>
+                    {eligibleFielderIds.map((id) => (
+                      <option key={id} value={id}>
+                        {formatPlayerDisplayName(
+                          playerMap.get(id)?.name || id,
+                          id,
+                          match,
+                          currentBowledCount
+                        )}
+                      </option>
                     ))}
                   </select>
                 </div>
@@ -2313,7 +2493,7 @@ export const LiveScoringView: React.FC<LiveScoringViewProps> = ({
         <div
           className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/55 backdrop-blur-xs"
           onClick={() => {
-            if (!isSaving) setBowlerSheetOpen(false);
+            if (!isSaving) closeBowlerSheet(requiresForcedReplacementReason);
           }}
         >
           <div
@@ -2326,37 +2506,123 @@ export const LiveScoringView: React.FC<LiveScoringViewProps> = ({
                 type="button"
                 disabled={isSaving}
                 onClick={() => {
-                  if (!isSaving) setBowlerSheetOpen(false);
+                  if (!isSaving) closeBowlerSheet(requiresForcedReplacementReason);
                 }}
+                aria-label="Close bowler sheet"
                 className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-xl disabled:opacity-60"
               >
                 <X className="w-5 h-5" />
               </button>
             </div>
+
+            {requiresForcedReplacementReason && (
+              <div className="mb-3 rounded-xl border border-[#B45309]/35 bg-[#B45309]/8 dark:bg-[#F59E0B]/10 dark:border-[#F59E0B]/30 p-3 space-y-2">
+                <div className="text-xs font-semibold text-[#92400E] dark:text-[#FDE68A]">
+                  Forced mid-over replacement reason required
+                </div>
+                <p className="text-[11px] text-[#92400E]/85 dark:text-[#FDE68A]/80">
+                  The active unfinished-over bowler entered batting. Choose a reason before picking the replacement bowler.
+                </p>
+                <div className="grid grid-cols-1 gap-1.5" role="radiogroup" aria-label="Replacement reason">
+                  {FORCED_BOWLER_REPLACEMENT_OPTIONS.map((opt) => {
+                    const selected = draftReplacementReason === opt.value;
+                    return (
+                      <button
+                        key={opt.value}
+                        type="button"
+                        role="radio"
+                        aria-checked={selected}
+                        onClick={() => {
+                          setDraftReplacementReason(opt.value);
+                          setBowlerSheetError('');
+                        }}
+                        className={`min-h-[40px] px-3 rounded-lg border text-left text-xs font-semibold transition-colors ${
+                          selected
+                            ? 'bg-[#0E6B47] dark:bg-[#22A06B] text-white border-[#0E6B47] dark:border-[#22A06B]'
+                            : 'bg-white dark:bg-[#0B110E] text-[#111815] dark:text-[#F1F5F3] border-[#DFE4E1] dark:border-[#23302A]'
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    );
+                  })}
+                </div>
+                {bowlerSheetError && (
+                  <p role="alert" className="text-xs font-medium text-[#C02E2E] dark:text-[#FCA5A5]">
+                    {bowlerSheetError}
+                  </p>
+                )}
+              </div>
+            )}
+
             <div className="divide-y divide-[#DFE4E1] dark:divide-[#23302A] overflow-y-auto">
-              {activeSides.bowlingSide.playerIds.map((id) => {
+              {activeEligibleBowlingIds.map((id) => {
                 const st = activeInnings.bowlingStats.find((b) => b.playerId === id);
                 const bowledPrevOver =
                   activeInnings.awaitingNewBowler && activeInnings.lastOverBowlerId === id;
+                const sideLegalBalls = cpEnabled
+                  ? getBowlerLegalBallsForSide(
+                      match,
+                      orderedMatchDeliveries,
+                      id,
+                      activeSides.bowlingSide.id,
+                      isLegalDelivery
+                    )
+                  : st?.legalBalls ?? 0;
                 const hitCap = Boolean(
-                  maxOversBowler && st && st.legalBalls >= maxOversBowler * match.config.ballsPerOver
+                  maxOversBowler && sideLegalBalls >= maxOversBowler * match.config.ballsPerOver
                 );
+                const isActiveBatter = Boolean(
+                  cpEnabled && (id === effStrikerId || id === effNonStrikerId)
+                );
+                const isReplacementPick = Boolean(
+                  unfinishedOverBowlerId && id !== unfinishedOverBowlerId
+                );
+                const isBlocked = isActiveBatter;
                 return (
                   <button
                     key={id}
                     type="button"
+                    disabled={isBlocked}
                     onClick={() => {
+                      if (isBlocked) return;
+                      if (
+                        requiresForcedReplacementReason &&
+                        isReplacementPick &&
+                        !draftReplacementReason
+                      ) {
+                        setBowlerSheetError(
+                          'Choose a replacement reason (sole remaining batter, injury, or unable to continue) first.'
+                        );
+                        return;
+                      }
                       setPendingBowlerId(id);
+                      setPendingBowlerReplacementReason(
+                        requiresForcedReplacementReason && isReplacementPick
+                          ? draftReplacementReason
+                          : ''
+                      );
+                      setDraftReplacementReason('');
+                      setBowlerSheetError('');
                       setBowlerSheetOpen(false);
                     }}
-                    className={`w-full min-h-[48px] py-2.5 flex items-center justify-between text-left ${
-                      bowledPrevOver || hitCap ? 'opacity-50' : ''
+                    className={`w-full min-h-[48px] py-2.5 flex items-center justify-between text-left disabled:cursor-not-allowed ${
+                      isBlocked || bowledPrevOver || hitCap ? 'opacity-50' : ''
                     }`}
                   >
                     <div>
-                      <div className="text-sm font-semibold">{playerMap.get(id)?.name || id}</div>
+                      <div className="text-sm font-semibold">
+                        {formatPlayerDisplayName(
+                          playerMap.get(id)?.name || id,
+                          id,
+                          match,
+                          currentBowledCount
+                        )}
+                      </div>
                       <div className="text-[11px] text-[#526059] dark:text-[#8FA098]">
-                        {bowledPrevOver
+                        {isActiveBatter
+                          ? 'Currently batting'
+                          : bowledPrevOver
                           ? 'Bowled last over'
                           : hitCap
                           ? `Max ${maxOversBowler} overs reached`
@@ -2370,6 +2636,19 @@ export const LiveScoringView: React.FC<LiveScoringViewProps> = ({
                 );
               })}
             </div>
+
+            {requiresForcedReplacementReason && (
+              <div className="pt-3 mt-3 border-t border-[#DFE4E1] dark:border-[#23302A]">
+                <button
+                  type="button"
+                  disabled={isSaving}
+                  onClick={() => closeBowlerSheet(true)}
+                  className="w-full min-h-[44px] rounded-xl border border-[#DFE4E1] dark:border-[#23302A] text-sm font-medium text-[#111815] dark:text-[#F1F5F3]"
+                >
+                  Cancel
+                </button>
+              </div>
+            )}
           </div>
         </div>
       )}
@@ -2430,6 +2709,8 @@ export const LiveScoringView: React.FC<LiveScoringViewProps> = ({
         inn2={inn2}
         inn1Label={inn1Sides.battingSide.shortCode}
         inn2Label={inn2 ? inn2Sides.battingSide.shortCode : undefined}
+        match={match}
+        priorBowledCountById={priorBowledCountById}
         playerNameMap={playerNameMap}
         isReadOnly={isAbandoned}
         isBusy={isSaving}
