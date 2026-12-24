@@ -50,13 +50,17 @@ export type MatchMembershipReason =
   | 'common-player-setup'
   | 'mid-match-common-player'
   | 'forced-bowler-replacement'
+  | 'sole-remaining-batter'
   | 'injury'
+  | 'unable-to-continue'
   | 'unavailable'
   | 'manual';
 
 export type BowlerReplacementReason =
   | 'common-player-switch'
+  | 'sole-remaining-batter'
   | 'injury'
+  | 'unable-to-continue'
   | 'manual';
 
 /**
@@ -79,6 +83,8 @@ export interface MatchMembershipEvent {
    */
   effectiveAfterDeliveryCount: number;
   reason?: MatchMembershipReason;
+  /** Optional specific forced-replacement cause preserved when reason is 'forced-bowler-replacement'. */
+  bowlerReplacementReason?: BowlerReplacementReason;
   /** Audit timestamp only; never used for ordering or replay. */
   recordedAt: number;
 }

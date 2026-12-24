@@ -1,4 +1,5 @@
 import type {
+  BowlerReplacementReason,
   DeliveryEvent,
   Match,
   MatchConfig,
@@ -127,10 +128,10 @@ export interface EligibilityValidationResult {
   issues: EligibilityIssue[];
 }
 
-export type ForcedMembershipExceptionReason =
-  | 'sole-remaining-batter'
-  | 'injury'
-  | 'unable-to-continue';
+export type ForcedMembershipExceptionReason = Extract<
+  BowlerReplacementReason,
+  'sole-remaining-batter' | 'injury' | 'unable-to-continue'
+>;
 
 export type MembershipChangeIssueCode =
   | 'invalid-side-id'
@@ -144,6 +145,7 @@ export type MembershipChangeIssueCode =
   | 'replacement-bowler-not-eligible-on-side'
   | 'replacement-bowler-simultaneous-batter'
   | 'replacement-bowler-bowled-previous-over'
+  | 'replacement-bowler-quota-count-invalid'
   | 'replacement-bowler-team-quota-exceeded';
 
 export interface MembershipChangeIssue {
@@ -567,24 +569,27 @@ export function formatPlayerDisplayName(
 
 /**
  * Resolves represented batting and bowling side IDs for a delivery.
- * - Both explicit fields present & valid & distinct -> 'explicit' (takes precedence).
- * - Both absent -> 'legacy-innings' fallback (never rewrites historical records).
- * - Only one present -> explicit error ('partial-explicit-sides').
+ * - Both explicit fields present & non-empty & valid & distinct -> 'explicit' (takes precedence).
+ * - Both fields genuinely absent (`undefined`) -> 'legacy-innings' fallback (never rewrites historical records).
+ * - Either field explicitly supplied as empty/whitespace string -> explicit error ('invalid-explicit-sides').
+ * - Only one non-empty field present -> explicit error ('partial-explicit-sides').
  * - Invalid/unknown/equal explicit IDs -> explicit error ('invalid-explicit-sides').
  */
 export function resolveDeliverySides(
   match: Match,
   delivery: Pick<DeliveryEvent, 'inningsNumber' | 'battingSideId' | 'bowlingSideId'>
 ): DeliverySideResolution {
-  const hasBatting = delivery.battingSideId !== undefined && delivery.battingSideId !== '';
-  const hasBowling = delivery.bowlingSideId !== undefined && delivery.bowlingSideId !== '';
+  const hasBattingProp = delivery.battingSideId !== undefined;
+  const hasBowlingProp = delivery.bowlingSideId !== undefined;
 
-  if (hasBatting && hasBowling) {
+  if (hasBattingProp && hasBowlingProp) {
     const validSideIds = new Set([match.sideA.id, match.sideB.id]);
     const battingSideId = delivery.battingSideId!;
     const bowlingSideId = delivery.bowlingSideId!;
 
     if (
+      battingSideId.trim() === '' ||
+      bowlingSideId.trim() === '' ||
       !validSideIds.has(battingSideId) ||
       !validSideIds.has(bowlingSideId) ||
       battingSideId === bowlingSideId
@@ -604,7 +609,16 @@ export function resolveDeliverySides(
     };
   }
 
-  if (hasBatting !== hasBowling) {
+  if (hasBattingProp !== hasBowlingProp) {
+    const supplied = hasBattingProp ? delivery.battingSideId! : delivery.bowlingSideId!;
+    if (supplied.trim() === '') {
+      return {
+        valid: false,
+        errorCode: 'invalid-explicit-sides',
+        message:
+          'Delivery has malformed empty explicit side attribution; empty strings are not treated as absent.',
+      };
+    }
     return {
       valid: false,
       errorCode: 'partial-explicit-sides',
@@ -669,8 +683,15 @@ export function resolveFrozenMaxWickets(
 
 /**
  * Counts legal deliveries bowled by `bowlerId` specifically for `bowlingSideId`.
- * Uses caller-injected `isLegalDeliveryFn` to avoid any circular import with `scoring.ts`.
- * Deliveries with invalid or partial explicit attribution are skipped safely.
+ * Supports mixed histories (unattributed legacy deliveries resolved via innings
+ * mapping plus explicitly attributed deliveries). Uses caller-injected
+ * `isLegalDeliveryFn` to avoid any circular import with `scoring.ts`.
+ *
+ * Deliveries with invalid, empty-string, or partial explicit attribution are
+ * skipped without misattribution. Because this helper preserves its plain
+ * numeric return contract, CP-3 callers MUST separately validate delivery-side
+ * attribution (via `resolveDeliverySides`) so malformed records cannot
+ * silently hide from quota or accounting diagnostics.
  */
 export function getBowlerLegalBallsForSide(
   match: Match,
@@ -928,6 +949,21 @@ export function validateCommonPlayerDeliveryEligibility(
  * Evaluates a proposed `remove` or `deactivate-side` event ONLY against the
  * explicit snapshot supplied by its caller (CP-4 owns reading authoritative
  * Dexie state and committing the atomic transaction).
+ *
+ * - Both `currentUnfinishedOverBowlerId` and `activeBowlerId` are protected
+ *   against ordinary removal/deactivation without a valid forced exception.
+ * - When `forcedException` is supplied for an active bowler identified via
+ *   `activeBowlerId` (without `currentUnfinishedOverBowlerId`), replacement
+ *   validation still runs without inventing an unfinished-over state.
+ * - Replacement roster eligibility is validated unconditionally in both legacy
+ *   and explicit Common Player modes (without auto-classifying legacy players).
+ * - When a finite bowling quota (`maxOversPerBowler >= 0`) is configured,
+ *   `replacementBowlerLegalBallsForSide` must be a finite, non-negative integer;
+ *   missing or invalid counts fail closed.
+ * - Active fielding protection is independent: a forced bowling replacement
+ *   never silently clears an `activeFielderId` role. If an injury or
+ *   unavailability transition requires fielding-role removal too, the caller
+ *   must represent and validate that fielding transition explicitly.
  */
 export function validateMembershipChangeAgainstActiveRoles(
   input: MembershipChangeValidationInput
@@ -989,15 +1025,24 @@ export function validateMembershipChangeAgainstActiveRoles(
     Boolean(activeRoles.activeFielderId) &&
     event.playerId === activeRoles.activeFielderId;
 
-  if (isCommittedUnfinishedBowler) {
+  if (isCommittedUnfinishedBowler || isActiveBowler) {
     if (!forcedException) {
-      requiresExplicitBowlerReplacement = true;
-      issues.push({
-        code: 'unfinished-over-bowler-protected',
-        playerId: event.playerId,
-        sideId: event.sideId,
-        message: `Player "${event.playerId}" is committed to an unfinished over and cannot be removed or deactivated without an approved forced exception and explicit replacement bowler.`,
-      });
+      if (isCommittedUnfinishedBowler) {
+        requiresExplicitBowlerReplacement = true;
+        issues.push({
+          code: 'unfinished-over-bowler-protected',
+          playerId: event.playerId,
+          sideId: event.sideId,
+          message: `Player "${event.playerId}" is committed to an unfinished over and cannot be removed or deactivated without an approved forced exception and explicit replacement bowler.`,
+        });
+      } else {
+        issues.push({
+          code: 'active-role-protected-bowler',
+          playerId: event.playerId,
+          sideId: event.sideId,
+          message: `Cannot "${event.action}" player "${event.playerId}" during active bowling participation.`,
+        });
+      }
     } else {
       if (forcedException.reason === 'sole-remaining-batter') {
         const uniqueRemaining = dedupePreserveOrder(
@@ -1023,8 +1068,9 @@ export function validateMembershipChangeAgainstActiveRoles(
           code: 'replacement-requires-explicit-selection',
           playerId: event.playerId,
           sideId: event.sideId,
-          message:
-            'Forced removal/deactivation of an unfinished-over bowler requires an explicitly selected replacement bowler.',
+          message: isCommittedUnfinishedBowler
+            ? 'Forced removal/deactivation of an unfinished-over bowler requires an explicitly selected replacement bowler.'
+            : 'Forced removal/deactivation of an active bowler requires an explicitly selected replacement bowler.',
         });
       } else {
         const replacementId = forcedException.replacementBowlerId;
@@ -1038,23 +1084,22 @@ export function validateMembershipChangeAgainstActiveRoles(
           });
         }
 
-        if (isCommonPlayerEnabled(input.match)) {
-          const bowlingEligible = new Set(
-            getEligibleRosterForSideAtDeliveryCount(
-              input.match,
-              event.sideId,
-              input.deliveryCountBefore
-            )
-          );
-          if (!bowlingEligible.has(replacementId)) {
-            requiresExplicitBowlerReplacement = true;
-            issues.push({
-              code: 'replacement-bowler-not-eligible-on-side',
-              playerId: replacementId,
-              sideId: event.sideId,
-              message: `Replacement bowler "${replacementId}" is not eligible for bowling side "${event.sideId}".`,
-            });
-          }
+        // Validate replacement roster eligibility unconditionally in both explicit CP and legacy modes.
+        const bowlingEligible = new Set(
+          getEligibleRosterForSideAtDeliveryCount(
+            input.match,
+            event.sideId,
+            input.deliveryCountBefore
+          )
+        );
+        if (!bowlingEligible.has(replacementId)) {
+          requiresExplicitBowlerReplacement = true;
+          issues.push({
+            code: 'replacement-bowler-not-eligible-on-side',
+            playerId: replacementId,
+            sideId: event.sideId,
+            message: `Replacement bowler "${replacementId}" is not eligible for bowling side "${event.sideId}".`,
+          });
         }
 
         if (
@@ -1079,37 +1124,38 @@ export function validateMembershipChangeAgainstActiveRoles(
             code: 'replacement-bowler-bowled-previous-over',
             playerId: replacementId,
             sideId: event.sideId,
-            message: `Replacement bowler "${replacementId}" bowled the previous completed over and cannot finish this over.`,
+            message: isCommittedUnfinishedBowler
+              ? `Replacement bowler "${replacementId}" bowled the previous completed over and cannot finish this over.`
+              : `Replacement bowler "${replacementId}" bowled the previous completed over and cannot replace the active bowler.`,
           });
         }
 
         const maxOvers = input.match.config.maxOversPerBowler;
-        if (
-          typeof maxOvers === 'number' &&
-          Number.isFinite(maxOvers) &&
-          maxOvers >= 0 &&
-          typeof forcedException.replacementBowlerLegalBallsForSide === 'number'
-        ) {
-          const ballsPerOver = Math.max(1, input.match.config.ballsPerOver);
-          if (forcedException.replacementBowlerLegalBallsForSide >= maxOvers * ballsPerOver) {
+        if (typeof maxOvers === 'number' && Number.isFinite(maxOvers) && maxOvers >= 0) {
+          const legalBallsCount = forcedException.replacementBowlerLegalBallsForSide;
+          if (!isValidNonNegativeInteger(legalBallsCount)) {
             requiresExplicitBowlerReplacement = true;
             issues.push({
-              code: 'replacement-bowler-team-quota-exceeded',
+              code: 'replacement-bowler-quota-count-invalid',
               playerId: replacementId,
               sideId: event.sideId,
-              message: `Replacement bowler "${replacementId}" has reached the bowling quota (${maxOvers} overs) for side "${event.sideId}".`,
+              message: `A finite, non-negative integer replacementBowlerLegalBallsForSide is required to validate bowling quota (${maxOvers} overs) for side "${event.sideId}".`,
             });
+          } else {
+            const ballsPerOver = Math.max(1, input.match.config.ballsPerOver);
+            if (legalBallsCount >= maxOvers * ballsPerOver) {
+              requiresExplicitBowlerReplacement = true;
+              issues.push({
+                code: 'replacement-bowler-team-quota-exceeded',
+                playerId: replacementId,
+                sideId: event.sideId,
+                message: `Replacement bowler "${replacementId}" has reached the bowling quota (${maxOvers} overs) for side "${event.sideId}".`,
+              });
+            }
           }
         }
       }
     }
-  } else if (isActiveBowler) {
-    issues.push({
-      code: 'active-role-protected-bowler',
-      playerId: event.playerId,
-      sideId: event.sideId,
-      message: `Cannot "${event.action}" player "${event.playerId}" during active bowling participation.`,
-    });
   }
 
   if (isActiveFielder) {

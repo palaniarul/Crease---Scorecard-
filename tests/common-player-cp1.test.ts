@@ -454,6 +454,23 @@ describe('CP-1: Delivery-side attribution and legacy fallback', () => {
     assert.equal(unknownSide.valid, false);
     if (!unknownSide.valid) assert.equal(unknownSide.errorCode, 'invalid-explicit-sides');
   });
+
+  it('rejects empty-string and whitespace-only explicit side attribution without legacy fallback', () => {
+    const emptyCases: Array<Pick<DeliveryEvent, 'inningsNumber' | 'battingSideId' | 'bowlingSideId'>> = [
+      { inningsNumber: 1, battingSideId: '', bowlingSideId: '' },
+      { inningsNumber: 1, battingSideId: '', bowlingSideId: undefined },
+      { inningsNumber: 1, battingSideId: undefined, bowlingSideId: '' },
+      { inningsNumber: 1, battingSideId: '', bowlingSideId: 'side-b' },
+      { inningsNumber: 1, battingSideId: 'side-a', bowlingSideId: '' },
+      { inningsNumber: 1, battingSideId: '   ', bowlingSideId: 'side-b' },
+    ];
+
+    for (const delivery of emptyCases) {
+      const res = resolveDeliverySides(match, delivery);
+      assert.equal(res.valid, false);
+      if (!res.valid) assert.equal(res.errorCode, 'invalid-explicit-sides');
+    }
+  });
 });
 
 describe('CP-1: Frozen maximum wickets parity and invariance', () => {
@@ -567,6 +584,86 @@ describe('CP-1: Per-team bowling quota, legal balls, and previous-over rules', (
     assert.equal(
       getBowlerLegalBallsForSide(noReballWideMatch, deliveries, 'p1', 'side-b', isLegalDelivery),
       6
+    );
+  });
+
+  it('preserves quota continuity across mixed legacy unattributed and post-CP explicit deliveries', () => {
+    // Pre-CP legacy deliveries have neither battingSideId nor bowlingSideId.
+    const mixedDeliveries: DeliveryEvent[] = [
+      makeDelivery({ sequence: 1, inningsNumber: 1, bowlerId: 'p1', strikerId: 'p2', nonStrikerId: 'p3' }),
+      makeDelivery({ sequence: 2, inningsNumber: 1, bowlerId: 'p1', strikerId: 'p2', nonStrikerId: 'p3', batRuns: 1 }),
+      makeDelivery({ sequence: 3, inningsNumber: 1, bowlerId: 'p1', strikerId: 'p2', nonStrikerId: 'p3', extraType: 'wide' }),
+      makeDelivery({
+        sequence: 4,
+        inningsNumber: 1,
+        bowlerId: 'p1',
+        strikerId: 'p2',
+        nonStrikerId: 'p3',
+        wicket: { dismissalType: 'retired-hurt', dismissedPlayerId: 'p2' },
+      }),
+      makeDelivery({ sequence: 5, inningsNumber: 1, bowlerId: 'p1', strikerId: 'p2', nonStrikerId: 'p3', extraType: 'bye', extraRuns: 1 }),
+      // Post-CP explicit deliveries (innings 1 bowling for side-b, innings 2 bowling for side-a).
+      makeDelivery({ sequence: 6, inningsNumber: 1, bowlerId: 'p1', battingSideId: 'side-a', bowlingSideId: 'side-b', strikerId: 'p2', nonStrikerId: 'p3' }),
+      makeDelivery({ sequence: 7, inningsNumber: 1, bowlerId: 'p1', battingSideId: 'side-a', bowlingSideId: 'side-b', strikerId: 'p2', nonStrikerId: 'p3', extraType: 'no-ball' }),
+      makeDelivery({ sequence: 8, inningsNumber: 1, bowlerId: 'p1', battingSideId: 'side-a', bowlingSideId: 'side-b', strikerId: 'p2', nonStrikerId: 'p3' }),
+      makeDelivery({ sequence: 9, inningsNumber: 2, bowlerId: 'p1', battingSideId: 'side-b', bowlingSideId: 'side-a', strikerId: 'p5', nonStrikerId: 'p6' }),
+      makeDelivery({ sequence: 10, inningsNumber: 2, bowlerId: 'p1', battingSideId: 'side-b', bowlingSideId: 'side-a', strikerId: 'p5', nonStrikerId: 'p6', batRuns: 4 }),
+      // Malformed explicit attributions must be skipped without misattribution.
+      makeDelivery({ sequence: 11, inningsNumber: 1, bowlerId: 'p1', battingSideId: 'side-a', bowlingSideId: 'ghost', strikerId: 'p2', nonStrikerId: 'p3' }),
+      makeDelivery({ sequence: 12, inningsNumber: 1, bowlerId: 'p1', battingSideId: 'side-b', bowlingSideId: 'side-b', strikerId: 'p2', nonStrikerId: 'p3' }),
+      makeDelivery({ sequence: 13, inningsNumber: 1, bowlerId: 'p1', battingSideId: '', bowlingSideId: '', strikerId: 'p2', nonStrikerId: 'p3' }),
+      makeDelivery({ sequence: 14, inningsNumber: 1, bowlerId: 'p1', battingSideId: '', strikerId: 'p2', nonStrikerId: 'p3' }),
+    ];
+
+    const bowledBeforePromotion = countBowledDeliveries(mixedDeliveries.slice(0, 5), isNonDeliveryMatchEvent);
+    assert.equal(bowledBeforePromotion, 4);
+
+    const match = makeMatch({
+      commonPlayerMode: 'explicit',
+      battingFirstSideId: 'side-a',
+      membershipHistory: [
+        makeMembershipEvent({
+          id: 'promo-mid',
+          playerId: 'p1',
+          action: 'promote-common',
+          effectiveAfterDeliveryCount: bowledBeforePromotion,
+          reason: 'mid-match-common-player',
+        }),
+        makeMembershipEvent({
+          id: 'add-side-b-mid',
+          playerId: 'p1',
+          sideId: 'side-b',
+          action: 'add-side',
+          effectiveAfterDeliveryCount: bowledBeforePromotion,
+          reason: 'mid-match-common-player',
+        }),
+      ],
+    });
+
+    // 3 legacy legal balls + 2 post-CP explicit legal balls = 5 for side-b; 2 independent for side-a.
+    assert.equal(getBowlerLegalBallsForSide(match, mixedDeliveries, 'p1', 'side-b', isLegalDelivery), 5);
+    assert.equal(getBowlerLegalBallsForSide(match, mixedDeliveries, 'p1', 'side-a', isLegalDelivery), 2);
+
+    // No retrospective (CP) before k=4.
+    assert.equal(isCommonPlayerInMatch(match, 'p1', 3), false);
+    assert.equal(isCommonPlayerInMatch(match, 'p1', 4), true);
+
+    // Respects reballNoBalls: false and reballWides: false independently.
+    const noReballNoBallsMatch = makeMatch({
+      ...match,
+      config: { ...match.config, reballNoBalls: false },
+    });
+    assert.equal(
+      getBowlerLegalBallsForSide(noReballNoBallsMatch, mixedDeliveries, 'p1', 'side-b', isLegalDelivery),
+      6
+    );
+    const noReballBothMatch = makeMatch({
+      ...match,
+      config: { ...match.config, reballWides: false, reballNoBalls: false },
+    });
+    assert.equal(
+      getBowlerLegalBallsForSide(noReballBothMatch, mixedDeliveries, 'p1', 'side-b', isLegalDelivery),
+      7
     );
   });
 
@@ -916,5 +1013,340 @@ describe('CP-1: Active-role protection during membership changes (Section 7.1)',
     });
     assert.equal(validForced.valid, true);
     assert.equal(validForced.requiresExplicitBowlerReplacement, false);
+  });
+
+  it('accepts valid forced replacements for injury and unable-to-continue and aligns persisted reason types', () => {
+    const injuryRes = validateMembershipChangeAgainstActiveRoles({
+      match: dualMatch,
+      deliveryCountBefore: 3,
+      event: { playerId: 'p5', sideId: 'side-b', action: 'deactivate-side', effectiveAfterDeliveryCount: 3 },
+      activeRoles: { strikerId: 'p2', currentUnfinishedOverBowlerId: 'p5', bowlingSideId: 'side-b' },
+      forcedException: {
+        reason: 'injury',
+        replacementBowlerId: 'p6',
+        explicitlySelectedByScorer: true,
+        replacementLastOverBowlerIdForSide: 'p7',
+        replacementBowlerLegalBallsForSide: 5, // below limit (6)
+      },
+    });
+    assert.equal(injuryRes.valid, true);
+    assert.equal(injuryRes.requiresExplicitBowlerReplacement, false);
+
+    const unableRes = validateMembershipChangeAgainstActiveRoles({
+      match: dualMatch,
+      deliveryCountBefore: 3,
+      event: { playerId: 'p5', sideId: 'side-b', action: 'remove', effectiveAfterDeliveryCount: 3 },
+      activeRoles: { strikerId: 'p2', currentUnfinishedOverBowlerId: 'p5', bowlingSideId: 'side-b' },
+      forcedException: {
+        reason: 'unable-to-continue',
+        replacementBowlerId: 'p1', // dual-member CP eligible on side-b
+        explicitlySelectedByScorer: true,
+        replacementLastOverBowlerIdForSide: 'p7',
+        replacementBowlerLegalBallsForSide: 0,
+      },
+    });
+    assert.equal(unableRes.valid, true);
+    assert.equal(unableRes.requiresExplicitBowlerReplacement, false);
+
+    // Persisted event reason unions preserve all exact forced-replacement causes.
+    const events: MatchMembershipEvent[] = [
+      makeMembershipEvent({
+        id: 'ev-sole',
+        playerId: 'p1',
+        sideId: 'side-b',
+        action: 'deactivate-side',
+        effectiveAfterDeliveryCount: 3,
+        reason: 'forced-bowler-replacement',
+        bowlerReplacementReason: 'sole-remaining-batter',
+      }),
+      makeMembershipEvent({
+        id: 'ev-inj',
+        playerId: 'p5',
+        sideId: 'side-b',
+        action: 'deactivate-side',
+        effectiveAfterDeliveryCount: 4,
+        reason: 'injury',
+        bowlerReplacementReason: 'injury',
+      }),
+      makeMembershipEvent({
+        id: 'ev-utc',
+        playerId: 'p6',
+        sideId: 'side-b',
+        action: 'deactivate-side',
+        effectiveAfterDeliveryCount: 5,
+        reason: 'unable-to-continue',
+        bowlerReplacementReason: 'unable-to-continue',
+      }),
+    ];
+    assert.deepEqual(
+      events.map((e) => e.bowlerReplacementReason),
+      ['sole-remaining-batter', 'injury', 'unable-to-continue']
+    );
+    const deliveryWithReason = makeDelivery({
+      sequence: 6,
+      manualBowler: true,
+      bowlerReplacementReason: 'unable-to-continue',
+    });
+    assert.equal(deliveryWithReason.bowlerReplacementReason, 'unable-to-continue');
+  });
+
+  it('fails closed when bowling quota count is missing or invalid and checks quota boundaries', () => {
+    const invalidCounts: Array<number | undefined> = [
+      undefined,
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      Number.NEGATIVE_INFINITY,
+      -1,
+      2.5,
+    ];
+
+    for (const badCount of invalidCounts) {
+      const res = validateMembershipChangeAgainstActiveRoles({
+        match: dualMatch,
+        deliveryCountBefore: 3,
+        event: { playerId: 'p5', sideId: 'side-b', action: 'deactivate-side', effectiveAfterDeliveryCount: 3 },
+        activeRoles: { strikerId: 'p2', currentUnfinishedOverBowlerId: 'p5', bowlingSideId: 'side-b' },
+        forcedException: {
+          reason: 'injury',
+          replacementBowlerId: 'p6',
+          explicitlySelectedByScorer: true,
+          replacementBowlerLegalBallsForSide: badCount,
+        },
+      });
+      assert.equal(res.valid, false);
+      assert.equal(res.requiresExplicitBowlerReplacement, true);
+      assert.equal(res.issues[0].code, 'replacement-bowler-quota-count-invalid');
+    }
+
+    const atLimit = validateMembershipChangeAgainstActiveRoles({
+      match: dualMatch,
+      deliveryCountBefore: 3,
+      event: { playerId: 'p5', sideId: 'side-b', action: 'deactivate-side', effectiveAfterDeliveryCount: 3 },
+      activeRoles: { strikerId: 'p2', currentUnfinishedOverBowlerId: 'p5', bowlingSideId: 'side-b' },
+      forcedException: {
+        reason: 'injury',
+        replacementBowlerId: 'p6',
+        explicitlySelectedByScorer: true,
+        replacementBowlerLegalBallsForSide: 6,
+      },
+    });
+    assert.equal(atLimit.valid, false);
+    assert.equal(atLimit.requiresExplicitBowlerReplacement, true);
+    assert.equal(atLimit.issues[0].code, 'replacement-bowler-team-quota-exceeded');
+
+    // No quota configured -> omitting replacementBowlerLegalBallsForSide remains allowed.
+    const noQuotaMatch = makeMatch({
+      ...dualMatch,
+      config: { ...dualMatch.config, maxOversPerBowler: undefined },
+    });
+    const noQuotaRes = validateMembershipChangeAgainstActiveRoles({
+      match: noQuotaMatch,
+      deliveryCountBefore: 3,
+      event: { playerId: 'p5', sideId: 'side-b', action: 'deactivate-side', effectiveAfterDeliveryCount: 3 },
+      activeRoles: { strikerId: 'p2', currentUnfinishedOverBowlerId: 'p5', bowlingSideId: 'side-b' },
+      forcedException: {
+        reason: 'injury',
+        replacementBowlerId: 'p6',
+        explicitlySelectedByScorer: true,
+      },
+    });
+    assert.equal(noQuotaRes.valid, true);
+    assert.equal(noQuotaRes.requiresExplicitBowlerReplacement, false);
+  });
+
+  it('rejects self, simultaneous-batter, previous-over, and ineligible replacements in explicit and legacy modes', () => {
+    const selfRes = validateMembershipChangeAgainstActiveRoles({
+      match: dualMatch,
+      deliveryCountBefore: 3,
+      event: { playerId: 'p5', sideId: 'side-b', action: 'deactivate-side', effectiveAfterDeliveryCount: 3 },
+      activeRoles: { strikerId: 'p2', currentUnfinishedOverBowlerId: 'p5', bowlingSideId: 'side-b' },
+      forcedException: {
+        reason: 'injury',
+        replacementBowlerId: 'p5',
+        explicitlySelectedByScorer: true,
+        replacementBowlerLegalBallsForSide: 0,
+      },
+    });
+    assert.equal(selfRes.valid, false);
+    assert.equal(selfRes.issues[0].code, 'replacement-bowler-same-as-departing');
+
+    const explicitIneligible = validateMembershipChangeAgainstActiveRoles({
+      match: dualMatch,
+      deliveryCountBefore: 3,
+      event: { playerId: 'p5', sideId: 'side-b', action: 'deactivate-side', effectiveAfterDeliveryCount: 3 },
+      activeRoles: { strikerId: 'p2', currentUnfinishedOverBowlerId: 'p5', bowlingSideId: 'side-b' },
+      forcedException: {
+        reason: 'injury',
+        replacementBowlerId: 'p4', // belongs only to side-a
+        explicitlySelectedByScorer: true,
+        replacementBowlerLegalBallsForSide: 0,
+      },
+    });
+    assert.equal(explicitIneligible.valid, false);
+    assert.equal(explicitIneligible.issues[0].code, 'replacement-bowler-not-eligible-on-side');
+
+    const deactivatedMatch = makeMatch({
+      ...dualMatch,
+      membershipHistory: [
+        ...(dualMatch.membershipHistory ?? []),
+        makeMembershipEvent({
+          id: 'deact-p6',
+          playerId: 'p6',
+          sideId: 'side-b',
+          action: 'deactivate-side',
+          effectiveAfterDeliveryCount: 2,
+          reason: 'unavailable',
+        }),
+      ],
+    });
+    const deactivatedRes = validateMembershipChangeAgainstActiveRoles({
+      match: deactivatedMatch,
+      deliveryCountBefore: 3,
+      event: { playerId: 'p5', sideId: 'side-b', action: 'deactivate-side', effectiveAfterDeliveryCount: 3 },
+      activeRoles: { strikerId: 'p2', currentUnfinishedOverBowlerId: 'p5', bowlingSideId: 'side-b' },
+      forcedException: {
+        reason: 'unable-to-continue',
+        replacementBowlerId: 'p6',
+        explicitlySelectedByScorer: true,
+        replacementBowlerLegalBallsForSide: 0,
+      },
+    });
+    assert.equal(deactivatedRes.valid, false);
+    assert.equal(deactivatedRes.issues[0].code, 'replacement-bowler-not-eligible-on-side');
+
+    // Legacy mode enforces roster eligibility unconditionally without auto-classifying overlaps as CP.
+    const legacyOverlapMatch = makeMatch({
+      sideB: {
+        id: 'side-b',
+        name: 'Beta XI',
+        shortCode: 'BTX',
+        accentColor: '#1D4ED8',
+        playerIds: ['p1', 'p5', 'p6', 'p7'],
+      },
+      commonPlayerMode: undefined,
+    });
+    const legacyIneligible = validateMembershipChangeAgainstActiveRoles({
+      match: legacyOverlapMatch,
+      deliveryCountBefore: 3,
+      event: { playerId: 'p5', sideId: 'side-b', action: 'remove', effectiveAfterDeliveryCount: 3 },
+      activeRoles: { strikerId: 'p2', currentUnfinishedOverBowlerId: 'p5', bowlingSideId: 'side-b' },
+      forcedException: {
+        reason: 'injury',
+        replacementBowlerId: 'p4', // belongs only to side-a
+        explicitlySelectedByScorer: true,
+        replacementBowlerLegalBallsForSide: 0,
+      },
+    });
+    assert.equal(legacyIneligible.valid, false);
+    assert.equal(legacyIneligible.issues[0].code, 'replacement-bowler-not-eligible-on-side');
+    assert.equal(isCommonPlayerInMatch(legacyOverlapMatch, 'p1', 0), false);
+
+    const simultaneousBatter = validateMembershipChangeAgainstActiveRoles({
+      match: dualMatch,
+      deliveryCountBefore: 3,
+      event: { playerId: 'p5', sideId: 'side-b', action: 'deactivate-side', effectiveAfterDeliveryCount: 3 },
+      activeRoles: { strikerId: 'p1', nonStrikerId: 'p2', currentUnfinishedOverBowlerId: 'p5', bowlingSideId: 'side-b' },
+      forcedException: {
+        reason: 'injury',
+        replacementBowlerId: 'p1', // eligible on side-b, but currently batting striker
+        explicitlySelectedByScorer: true,
+        replacementBowlerLegalBallsForSide: 0,
+      },
+    });
+    assert.equal(simultaneousBatter.valid, false);
+    assert.equal(simultaneousBatter.issues[0].code, 'replacement-bowler-simultaneous-batter');
+
+    const prevOver = validateMembershipChangeAgainstActiveRoles({
+      match: dualMatch,
+      deliveryCountBefore: 3,
+      event: { playerId: 'p5', sideId: 'side-b', action: 'deactivate-side', effectiveAfterDeliveryCount: 3 },
+      activeRoles: { strikerId: 'p2', currentUnfinishedOverBowlerId: 'p5', bowlingSideId: 'side-b' },
+      forcedException: {
+        reason: 'unable-to-continue',
+        replacementBowlerId: 'p6',
+        explicitlySelectedByScorer: true,
+        replacementLastOverBowlerIdForSide: 'p6',
+        replacementBowlerLegalBallsForSide: 1,
+      },
+    });
+    assert.equal(prevOver.valid, false);
+    assert.equal(prevOver.issues[0].code, 'replacement-bowler-bowled-previous-over');
+  });
+
+  it('handles activeBowlerId forced exceptions, preserves active fielder protection, and scopes non-bowling side removal', () => {
+    const validActiveBowlerForced = validateMembershipChangeAgainstActiveRoles({
+      match: dualMatch,
+      deliveryCountBefore: 3,
+      event: { playerId: 'p5', sideId: 'side-b', action: 'deactivate-side', effectiveAfterDeliveryCount: 3 },
+      activeRoles: { strikerId: 'p2', activeBowlerId: 'p5', bowlingSideId: 'side-b' },
+      forcedException: {
+        reason: 'injury',
+        replacementBowlerId: 'p6',
+        explicitlySelectedByScorer: true,
+        replacementBowlerLegalBallsForSide: 2,
+      },
+    });
+    assert.equal(validActiveBowlerForced.valid, true);
+    assert.equal(validActiveBowlerForced.requiresExplicitBowlerReplacement, false);
+
+    const activeBowlerMissingQuota = validateMembershipChangeAgainstActiveRoles({
+      match: dualMatch,
+      deliveryCountBefore: 3,
+      event: { playerId: 'p5', sideId: 'side-b', action: 'deactivate-side', effectiveAfterDeliveryCount: 3 },
+      activeRoles: { strikerId: 'p2', activeBowlerId: 'p5', bowlingSideId: 'side-b' },
+      forcedException: {
+        reason: 'unable-to-continue',
+        replacementBowlerId: 'p6',
+        explicitlySelectedByScorer: true,
+      },
+    });
+    assert.equal(activeBowlerMissingQuota.valid, false);
+    assert.equal(activeBowlerMissingQuota.requiresExplicitBowlerReplacement, true);
+    assert.equal(activeBowlerMissingQuota.issues[0].code, 'replacement-bowler-quota-count-invalid');
+
+    // Active fielding protection stays independent even during a valid forced bowling replacement.
+    const alsoActiveFielder = validateMembershipChangeAgainstActiveRoles({
+      match: dualMatch,
+      deliveryCountBefore: 3,
+      event: { playerId: 'p5', sideId: 'side-b', action: 'deactivate-side', effectiveAfterDeliveryCount: 3 },
+      activeRoles: {
+        strikerId: 'p2',
+        currentUnfinishedOverBowlerId: 'p5',
+        activeFielderId: 'p5',
+        bowlingSideId: 'side-b',
+      },
+      forcedException: {
+        reason: 'injury',
+        replacementBowlerId: 'p6',
+        explicitlySelectedByScorer: true,
+        replacementBowlerLegalBallsForSide: 0,
+      },
+    });
+    assert.equal(alsoActiveFielder.valid, false);
+    assert.equal(alsoActiveFielder.requiresExplicitBowlerReplacement, false);
+    assert.deepEqual(
+      alsoActiveFielder.issues.map((i) => i.code),
+      ['active-role-protected-fielder']
+    );
+
+    // Removing/deactivating a dual-member CP from the non-bowling side must not trigger bowling protection.
+    for (const action of ['remove', 'deactivate-side'] as const) {
+      const nonBowlingSideRes = validateMembershipChangeAgainstActiveRoles({
+        match: dualMatch,
+        deliveryCountBefore: 3,
+        event: { playerId: 'p1', sideId: 'side-a', action, effectiveAfterDeliveryCount: 3 },
+        activeRoles: {
+          strikerId: 'p2',
+          nonStrikerId: 'p3',
+          activeBowlerId: 'p1',
+          currentUnfinishedOverBowlerId: 'p1',
+          activeFielderId: 'p1',
+          bowlingSideId: 'side-b',
+        },
+      });
+      assert.equal(nonBowlingSideRes.valid, true);
+      assert.equal(nonBowlingSideRes.requiresExplicitBowlerReplacement, false);
+      assert.equal(nonBowlingSideRes.issues.length, 0);
+    }
   });
 });
