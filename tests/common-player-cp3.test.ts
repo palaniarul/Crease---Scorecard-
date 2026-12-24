@@ -9,6 +9,7 @@ import type {
   MatchMembershipEvent,
 } from '../src/types/cricket';
 import {
+  computeAllPlayerCareerStats,
   computeInnings,
   computeMatchResult,
   getMatchSidesForInnings,
@@ -20,6 +21,7 @@ import {
   isCommonPlayerInMatch,
 } from '../src/engine/commonPlayer';
 import { isLegalDelivery } from '../src/engine/scoring';
+import { db, refreshMatchSummary } from '../src/db/database';
 
 function makeConfig(overrides: Partial<MatchConfig> = {}): MatchConfig {
   return {
@@ -1119,5 +1121,606 @@ describe('CP-3A — Frozen maximum wickets across all four sites & refreshMatchS
     const inn2 = computeInnings(match.inningsMeta[2]!, allDeliveries, getMatchSidesForInnings(match, 2).battingSide, match.config, {}, inn1.totalRuns + 1, 0, { match });
     const summaryResult = computeMatchResult(match, inn1, inn2);
     assert.equal(summaryResult?.summary, 'Beta XI won by 4 wickets');
+  });
+});
+
+describe('CP-3A Hardening — H1: Reconstruction prior-innings context & canAutoApply gating', () => {
+  it('26. recognizes a player added after Innings 1 when reconstructing Innings 2 (via allMatchDeliveries, priorDeliveries, and unfiltered oldRawEvents)', () => {
+    const match = makeMatch({
+      commonPlayerMode: 'explicit',
+      commonPlayerIds: ['x2'],
+      config: makeConfig({ ballsPerOver: 2, oversPerInnings: 4 }),
+      membershipHistory: [
+        // Effective after 2 bowled deliveries (1 legal + 1 retired-hurt [excluded] + 1 wide = 2 bowled).
+        makeMembershipEvent('add-after-2', 'x2', 'add-side', 2, { sideId: 'B' }),
+      ],
+      inningsMeta: {
+        1: {
+          inningsNumber: 1,
+          battingSideId: 'A',
+          bowlingSideId: 'B',
+          openerStrikerId: 'a1',
+          openerNonStrikerId: 'a2',
+          openingBowlerId: 'b1',
+          declared: true,
+          startedAt: 1000,
+        },
+        2: {
+          inningsNumber: 2,
+          battingSideId: 'B',
+          bowlingSideId: 'A',
+          openerStrikerId: 'x2',
+          openerNonStrikerId: 'b2',
+          openingBowlerId: 'a1',
+          target: 6,
+          startedAt: 2000,
+        },
+      },
+    });
+    const inn1Balls = [
+      makeBall(1, { inningsNumber: 1, batRuns: 4, battingSideId: 'A', bowlingSideId: 'B' }),
+      makeBall(2, { inningsNumber: 1, wicket: { dismissalType: 'retired-hurt', dismissedPlayerId: 'a2' }, battingSideId: 'A', bowlingSideId: 'B' }),
+      makeBall(3, { inningsNumber: 1, extraType: 'wide', extraRuns: 0, battingSideId: 'A', bowlingSideId: 'B' }),
+    ];
+    const inn2Balls = [
+      makeBall(4, { inningsNumber: 2, strikerId: 'x2', nonStrikerId: 'b2', bowlerId: 'a1', batRuns: 1, battingSideId: 'B', bowlingSideId: 'A' }),
+    ];
+    const allBalls = [...inn1Balls, ...inn2Balls];
+
+    // Path A: unfiltered allBalls passed as oldRawEvents/candidateRawEvents
+    const reconFromAll = reconstructInningsDeliveries(
+      match.inningsMeta[2]!,
+      allBalls,
+      allBalls,
+      match.sideB,
+      match.config,
+      { match, target: 6 }
+    );
+    assert.equal(reconFromAll.computed.hasBlockingValidationErrors, undefined);
+    assert.equal(reconFromAll.canAutoApply, true);
+    assert.equal(reconFromAll.computed.totalRuns, 1);
+    assert.equal(reconFromAll.computed.legalBalls, 1);
+
+    // Path B: explicit priorDeliveries
+    const reconFromPrior = reconstructInningsDeliveries(
+      match.inningsMeta[2]!,
+      inn2Balls,
+      inn2Balls,
+      match.sideB,
+      match.config,
+      { match, target: 6, priorDeliveries: inn1Balls }
+    );
+    assert.equal(reconFromPrior.computed.hasBlockingValidationErrors, undefined);
+    assert.equal(reconFromPrior.canAutoApply, true);
+
+    // Path C: explicit allMatchDeliveries (must NOT double-count current-innings events)
+    const reconFromAllOpt = reconstructInningsDeliveries(
+      match.inningsMeta[2]!,
+      inn2Balls,
+      inn2Balls,
+      match.sideB,
+      match.config,
+      { match, target: 6, allMatchDeliveries: allBalls }
+    );
+    assert.equal(reconFromAllOpt.computed.hasBlockingValidationErrors, undefined);
+    assert.equal(reconFromAllOpt.canAutoApply, true);
+    assert.equal(reconFromAllOpt.computed.deliveries.length, 1);
+    assert.equal(reconFromAllOpt.computed.legalBalls, 1);
+  });
+
+  it('27. carries prior-innings bowling quota usage into Innings 2 and blocks canAutoApply when exceeded', () => {
+    const match = makeMatch({
+      commonPlayerMode: 'explicit',
+      commonPlayerIds: ['b1'],
+      config: makeConfig({ ballsPerOver: 2, oversPerInnings: 4, maxOversPerBowler: 1 }),
+      membershipHistory: [
+        makeMembershipEvent('cp-a', 'b1', 'add-side', 0, { sideId: 'A' }),
+      ],
+      inningsMeta: {
+        1: {
+          inningsNumber: 1,
+          battingSideId: 'A',
+          bowlingSideId: 'B',
+          openerStrikerId: 'a1',
+          openerNonStrikerId: 'a2',
+          openingBowlerId: 'b1',
+          declared: true,
+          startedAt: 1000,
+        },
+        2: {
+          inningsNumber: 2,
+          battingSideId: 'B',
+          bowlingSideId: 'A',
+          openerStrikerId: 'b2',
+          openerNonStrikerId: 'b3',
+          openingBowlerId: 'b1',
+          target: 20,
+          startedAt: 2000,
+        },
+      },
+    });
+    const inn1Balls = [
+      makeBall(1, { inningsNumber: 1, bowlerId: 'b1', battingSideId: 'A', bowlingSideId: 'B' }),
+      makeBall(2, { inningsNumber: 1, bowlerId: 'b1', battingSideId: 'A', bowlingSideId: 'B' }),
+    ];
+    // Explicitly attributed to bowlingSideId='B' again in Innings 2 -> exceeds b1's 1-over cap for Side B!
+    const inn2Exceeding = [
+      makeBall(3, { inningsNumber: 2, strikerId: 'b2', nonStrikerId: 'b3', bowlerId: 'b1', battingSideId: 'A', bowlingSideId: 'B' }),
+    ];
+    const reconExceeded = reconstructInningsDeliveries(
+      match.inningsMeta[2]!,
+      [...inn1Balls, ...inn2Exceeding],
+      [...inn1Balls, ...inn2Exceeding],
+      match.sideB,
+      match.config,
+      { match, target: 20 }
+    );
+    assert.equal(reconExceeded.computed.hasBlockingValidationErrors, true);
+    assert.ok(reconExceeded.computed.validationIssues?.some((i) => i.code === 'bowler-team-quota-exceeded'));
+    assert.equal(reconExceeded.canAutoApply, false);
+
+    // Same bowler bowling for Side A (separate quota!) remains clean and auto-applicable.
+    const inn2Independent = [
+      makeBall(3, { inningsNumber: 2, strikerId: 'b2', nonStrikerId: 'b3', bowlerId: 'b1', battingSideId: 'B', bowlingSideId: 'A' }),
+      makeBall(4, { inningsNumber: 2, strikerId: 'b2', nonStrikerId: 'b3', bowlerId: 'b1', battingSideId: 'B', bowlingSideId: 'A' }),
+    ];
+    const reconOk = reconstructInningsDeliveries(
+      match.inningsMeta[2]!,
+      [...inn1Balls, ...inn2Independent],
+      [...inn1Balls, ...inn2Independent],
+      match.sideB,
+      match.config,
+      { match, target: 20 }
+    );
+    assert.equal(reconOk.computed.hasBlockingValidationErrors, undefined);
+    assert.equal(reconOk.canAutoApply, true);
+    assert.equal(reconOk.computed.legalBalls, 2);
+  });
+
+  it('28. keeps Innings 1 prior-innings context empty even if caller passes extra deliveries', () => {
+    const match = makeMatch({
+      commonPlayerMode: 'explicit',
+      membershipHistory: [
+        // Effective only after 2 bowled deliveries; Innings 1 ball 1 has count 0 -> MUST still fail!
+        makeMembershipEvent('add-after-2', 'x1', 'add-side', 2, { sideId: 'A' }),
+      ],
+    });
+    const inn1Balls = [
+      makeBall(1, { inningsNumber: 1, strikerId: 'x1', nonStrikerId: 'a2', bowlerId: 'b1', battingSideId: 'A', bowlingSideId: 'B' }),
+    ];
+    const bogusPrior = [
+      makeBall(90, { inningsNumber: 2, strikerId: 'b1', nonStrikerId: 'b2', bowlerId: 'a1', battingSideId: 'B', bowlingSideId: 'A' }),
+      makeBall(91, { inningsNumber: 2, strikerId: 'b1', nonStrikerId: 'b2', bowlerId: 'a1', battingSideId: 'B', bowlingSideId: 'A' }),
+    ];
+    const recon = reconstructInningsDeliveries(
+      match.inningsMeta[1],
+      inn1Balls,
+      inn1Balls,
+      match.sideA,
+      match.config,
+      { match, priorDeliveries: bogusPrior, allMatchDeliveries: [...bogusPrior, ...inn1Balls] }
+    );
+    assert.equal(recon.computed.hasBlockingValidationErrors, true);
+    assert.ok(recon.computed.validationIssues?.some((i) => i.code === 'batter-not-eligible-on-side' && i.playerId === 'x1'));
+    assert.equal(recon.canAutoApply, false);
+  });
+
+  it('29. sets canAutoApply to false whenever computed.hasBlockingValidationErrors is true even if issues is empty', () => {
+    const match = makeMatch({ commonPlayerMode: 'explicit' });
+    const badBalls = [
+      makeBall(1, { battingSideId: 'A' }), // partial explicit side -> computed blocking error, issues empty!
+    ];
+    const recon = reconstructInningsDeliveries(
+      match.inningsMeta[1],
+      badBalls,
+      badBalls,
+      match.sideA,
+      match.config,
+      { match }
+    );
+    assert.equal(recon.issues.length, 0);
+    assert.equal(recon.computed.hasBlockingValidationErrors, true);
+    assert.equal(recon.canAutoApply, false);
+  });
+});
+
+describe('CP-3A Hardening — H2: Final legal ball must not be classified as unfinished over', () => {
+  it('30. does not emit false bowler-committed-to-unfinished-over on final legal ball while preserving genuine simultaneous-bat-and-bowl', () => {
+    const match = makeMatch({
+      commonPlayerMode: 'explicit',
+      commonPlayerIds: ['b1'],
+      config: makeConfig({ ballsPerOver: 2, oversPerInnings: 4, maxOversPerBowler: 2 }),
+      membershipHistory: [
+        makeMembershipEvent('cp-a', 'b1', 'add-side', 0, { sideId: 'A' }),
+      ],
+    });
+    const balls = [
+      makeBall(1, { bowlerId: 'b1', battingSideId: 'A', bowlingSideId: 'B' }),
+      makeBall(2, {
+        bowlerId: 'b1',
+        battingSideId: 'A',
+        bowlingSideId: 'B',
+        wicket: { dismissalType: 'bowled', dismissedPlayerId: 'a1', nextBatterId: 'b1' },
+      }),
+    ];
+    const res = computeInnings(match.inningsMeta[1], balls, match.sideA, match.config, {}, undefined, 0, { match });
+    const codes = res.validationIssues?.map((i) => i.code) ?? [];
+    assert.equal(res.hasBlockingValidationErrors, true);
+    assert.ok(codes.includes('simultaneous-bat-and-bowl'), 'must preserve genuine simultaneous-bat-and-bowl');
+    assert.ok(!codes.includes('bowler-committed-to-unfinished-over'), 'must NOT emit false unfinished-over error on final legal ball');
+  });
+
+  it('31. does not emit false sole-remaining-batter-requires-bowler-replacement on final legal ball', () => {
+    const match = makeMatch({
+      commonPlayerMode: 'explicit',
+      commonPlayerIds: ['b1'],
+      config: makeConfig({ ballsPerOver: 2, oversPerInnings: 4, maxOversPerBowler: 2, lastManBatting: true }),
+      sideA: { id: 'A', name: 'Alpha', shortCode: 'ALP', accentColor: '#000', playerIds: ['a1', 'a2'] },
+      membershipHistory: [
+        makeMembershipEvent('cp-a', 'b1', 'add-side', 0, { sideId: 'A' }),
+      ],
+    });
+    const balls = [
+      makeBall(1, { bowlerId: 'b1', battingSideId: 'A', bowlingSideId: 'B' }),
+      makeBall(2, {
+        bowlerId: 'b1',
+        battingSideId: 'A',
+        bowlingSideId: 'B',
+        wicket: { dismissalType: 'bowled', dismissedPlayerId: 'a1', nextBatterId: 'b1' },
+      }),
+    ];
+    const res = computeInnings(match.inningsMeta[1], balls, match.sideA, match.config, {}, undefined, 0, { match });
+    const codes = res.validationIssues?.map((i) => i.code) ?? [];
+    assert.ok(codes.includes('simultaneous-bat-and-bowl'));
+    assert.ok(!codes.includes('sole-remaining-batter-requires-bowler-replacement'));
+    assert.ok(!codes.includes('bowler-committed-to-unfinished-over'));
+  });
+
+  it('32. still recognizes unfinished-over bowler on mid-over wicket, ball-1 wide/no-ball wicket, and next ball after wide/no-ball', () => {
+    const match = makeMatch({
+      commonPlayerMode: 'explicit',
+      commonPlayerIds: ['b1'],
+      config: makeConfig({ ballsPerOver: 4, oversPerInnings: 4, maxOversPerBowler: 2 }),
+      membershipHistory: [
+        makeMembershipEvent('cp-a', 'b1', 'add-side', 0, { sideId: 'A' }),
+      ],
+    });
+
+    // Mid-over wicket before final legal ball (ball 2 of 4)
+    const midOver = computeInnings(
+      match.inningsMeta[1],
+      [
+        makeBall(1, { bowlerId: 'b1', battingSideId: 'A', bowlingSideId: 'B' }),
+        makeBall(2, {
+          bowlerId: 'b1',
+          battingSideId: 'A',
+          bowlingSideId: 'B',
+          wicket: { dismissalType: 'bowled', dismissedPlayerId: 'a1', nextBatterId: 'b1' },
+        }),
+      ],
+      match.sideA,
+      match.config,
+      {},
+      undefined,
+      0,
+      { match }
+    );
+    assert.ok(midOver.validationIssues?.some((i) => i.code === 'bowler-committed-to-unfinished-over'));
+
+    // Ball-1 wide with run-out naming b1
+    const ball1Wide = computeInnings(
+      match.inningsMeta[1],
+      [
+        makeBall(1, {
+          bowlerId: 'b1',
+          extraType: 'wide',
+          extraRuns: 0,
+          battingSideId: 'A',
+          bowlingSideId: 'B',
+          wicket: { dismissalType: 'run-out', dismissedPlayerId: 'a1', nextBatterId: 'b1' },
+        }),
+      ],
+      match.sideA,
+      match.config,
+      {},
+      undefined,
+      0,
+      { match }
+    );
+    assert.ok(ball1Wide.validationIssues?.some((i) => i.code === 'bowler-committed-to-unfinished-over'));
+
+    // Ball-1 no-ball followed by retired-hurt naming b1 (enteringBowlerId === b1, legalBalls === 0, overMap has over 1)
+    const afterNoBall = computeInnings(
+      match.inningsMeta[1],
+      [
+        makeBall(1, { bowlerId: 'b1', extraType: 'no-ball', extraRuns: 0, battingSideId: 'A', bowlingSideId: 'B' }),
+        makeBall(2, {
+          bowlerId: 'b1',
+          battingSideId: 'A',
+          bowlingSideId: 'B',
+          wicket: { dismissalType: 'retired-hurt', dismissedPlayerId: 'a1', nextBatterId: 'b1' },
+        }),
+      ],
+      match.sideA,
+      match.config,
+      {},
+      undefined,
+      0,
+      { match }
+    );
+    assert.ok(afterNoBall.validationIssues?.some((i) => i.code === 'bowler-committed-to-unfinished-over'));
+  });
+});
+
+describe('CP-3A Hardening — H3: Career statistics receive Match context', () => {
+  it('33. passes Match context inside computeAllPlayerCareerStats so maxWicketsAtStart is honored for both innings', () => {
+    const match = makeMatch({
+      commonPlayerMode: 'explicit',
+      config: makeConfig({ playersPerSide: 5, oversPerInnings: 4, ballsPerOver: 6 }),
+      sideA: { id: 'A', name: 'Alpha', shortCode: 'ALP', accentColor: '#000', playerIds: ['a1', 'a2', 'a3', 'a4'] },
+      sideB: { id: 'B', name: 'Beta', shortCode: 'BET', accentColor: '#111', playerIds: ['b1', 'b2', 'b3', 'b4'] },
+      inningsMeta: {
+        1: {
+          inningsNumber: 1,
+          battingSideId: 'A',
+          bowlingSideId: 'B',
+          openerStrikerId: 'a1',
+          openerNonStrikerId: 'a2',
+          openingBowlerId: 'b1',
+          maxWicketsAtStart: 1, // frozen lower than live roster count (4 -> 3)
+          startedAt: 1000,
+        },
+        2: {
+          inningsNumber: 2,
+          battingSideId: 'B',
+          bowlingSideId: 'A',
+          openerStrikerId: 'b1',
+          openerNonStrikerId: 'b2',
+          openingBowlerId: 'a1',
+          maxWicketsAtStart: 1, // frozen lower than live roster count (4 -> 3)
+          target: 10,
+          startedAt: 2000,
+        },
+      },
+    });
+    const deliveries = [
+      makeBall(1, { inningsNumber: 1, strikerId: 'a1', nonStrikerId: 'a2', bowlerId: 'b1', wicket: { dismissalType: 'bowled', dismissedPlayerId: 'a1', nextBatterId: 'a3' } }),
+      makeBall(2, { inningsNumber: 1, strikerId: 'a3', nonStrikerId: 'a2', bowlerId: 'b1', batRuns: 4 }),
+      makeBall(3, { inningsNumber: 2, strikerId: 'b1', nonStrikerId: 'b2', bowlerId: 'a1', wicket: { dismissalType: 'bowled', dismissedPlayerId: 'b1', nextBatterId: 'b3' } }),
+      makeBall(4, { inningsNumber: 2, strikerId: 'b3', nonStrikerId: 'b2', bowlerId: 'a1', batRuns: 2 }),
+    ];
+
+    // Confirm both innings honor maxWicketsAtStart=1 when { match } is supplied
+    // (whereas omitting { match } incorrectly leaves both innings incomplete against live roster size 4 -> max 3).
+    const inn1Direct = computeInnings(match.inningsMeta[1], deliveries, match.sideA, match.config, {}, undefined, 0, { match });
+    const inn1NoMatch = computeInnings(match.inningsMeta[1], deliveries, match.sideA, match.config);
+    const inn2Direct = computeInnings(match.inningsMeta[2]!, deliveries, match.sideB, match.config, {}, inn1Direct.totalRuns + 1, 0, { match });
+    const inn2NoMatch = computeInnings(match.inningsMeta[2]!, deliveries, match.sideB, match.config, {}, inn1NoMatch.totalRuns + 1);
+    assert.equal(inn1Direct.isComplete, true);
+    assert.equal(inn1Direct.completionReason, 'all-out');
+    assert.equal(inn1NoMatch.isComplete, false);
+    assert.equal(inn2Direct.isComplete, true);
+    assert.equal(inn2Direct.completionReason, 'all-out');
+    assert.equal(inn2NoMatch.isComplete, false);
+
+    // Note: computeInnings intentionally retains trailing recorded deliveries in stats rather than silently dropping them.
+    const stats = computeAllPlayerCareerStats([match], deliveries);
+    assert.equal(stats.get('b1')?.wickets ?? 0, 1);
+    assert.equal(stats.get('a1')?.wickets ?? 0, 1);
+    assert.equal(stats.get('a3')?.runs ?? 0, 4);
+    assert.equal(stats.get('b3')?.runs ?? 0, 2);
+
+    // Confirm explicit CP attribution and eligibility validation are not bypassed on the exact call shape used here.
+    const cpBadMatch = makeMatch({
+      commonPlayerMode: 'explicit',
+      membershipHistory: [],
+    });
+    const badInn = computeInnings(
+      cpBadMatch.inningsMeta[1],
+      [makeBall(1, { strikerId: 'unknown-player', battingSideId: 'A', bowlingSideId: 'B' })],
+      cpBadMatch.sideA,
+      cpBadMatch.config,
+      {},
+      undefined,
+      0,
+      { match: cpBadMatch }
+    );
+    assert.equal(badInn.hasBlockingValidationErrors, true);
+    assert.ok(badInn.validationIssues?.some((i) => i.code === 'batter-not-eligible-on-side'));
+
+    // Source parity check confirming both computeInnings calls inside computeAllPlayerCareerStats forward { match }.
+    const scoringSource = fs.readFileSync(path.resolve('src/engine/scoring.ts'), 'utf8');
+    const fnStart = scoringSource.indexOf('export function computeAllPlayerCareerStats');
+    const fnEnd = scoringSource.indexOf('export function buildMatchTextSummary');
+    assert.ok(fnStart !== -1 && fnEnd > fnStart);
+    const fnBody = scoringSource.slice(fnStart, fnEnd);
+    assert.equal((fnBody.match(/\{\s*match\s*\}/g) ?? []).length, 2);
+  });
+});
+
+describe('CP-3A Hardening — M3: Malformed membershipHistory fails closed without throwing', () => {
+  it('34. handles undefined and empty array cleanly while failing closed on string, null, malformed entries, and invalid delivery counts', () => {
+    const ball = makeBall(1, { battingSideId: 'A', bowlingSideId: 'B' });
+
+    // undefined -> valid
+    const mUndef = makeMatch({ commonPlayerMode: 'explicit', membershipHistory: undefined });
+    assert.equal(computeInnings(mUndef.inningsMeta[1], [ball], mUndef.sideA, mUndef.config, {}, undefined, 0, { match: mUndef }).hasBlockingValidationErrors, undefined);
+
+    // empty array -> valid
+    const mEmpty = makeMatch({ commonPlayerMode: 'explicit', membershipHistory: [] });
+    assert.equal(computeInnings(mEmpty.inningsMeta[1], [ball], mEmpty.sideA, mEmpty.config, {}, undefined, 0, { match: mEmpty }).hasBlockingValidationErrors, undefined);
+
+    // non-array string -> blocking error, no throw
+    const mStr = makeMatch({ commonPlayerMode: 'explicit', membershipHistory: 'corrupt' as unknown as MatchMembershipEvent[] });
+    const rStr = computeInnings(mStr.inningsMeta[1], [ball], mStr.sideA, mStr.config, {}, undefined, 0, { match: mStr });
+    assert.equal(rStr.hasBlockingValidationErrors, true);
+    assert.ok(rStr.validationIssues?.some((i) => i.code === 'membership-history-error' && i.severity === 'error'));
+
+    // null -> blocking error (must NOT silently default to empty array!)
+    const mNull = makeMatch({ commonPlayerMode: 'explicit', membershipHistory: null as unknown as MatchMembershipEvent[] });
+    const rNull = computeInnings(mNull.inningsMeta[1], [ball], mNull.sideA, mNull.config, {}, undefined, 0, { match: mNull });
+    assert.equal(rNull.hasBlockingValidationErrors, true);
+    assert.ok(rNull.validationIssues?.some((i) => i.code === 'membership-history-error' && i.severity === 'error'));
+
+    // non-array even with zero deliveries -> still fails closed
+    const rZero = computeInnings(mNull.inningsMeta[1], [], mNull.sideA, mNull.config, {}, undefined, 0, { match: mNull });
+    assert.equal(rZero.hasBlockingValidationErrors, true);
+
+    // malformed array entries (null primitive & missing/invalid fields) -> blocking error, no throw
+    const mBadEntry = makeMatch({
+      commonPlayerMode: 'explicit',
+      membershipHistory: [null as unknown as MatchMembershipEvent],
+    });
+    const rBadEntry = computeInnings(mBadEntry.inningsMeta[1], [ball], mBadEntry.sideA, mBadEntry.config, {}, undefined, 0, { match: mBadEntry });
+    assert.equal(rBadEntry.hasBlockingValidationErrors, true);
+    assert.ok(rBadEntry.validationIssues?.some((i) => i.code === 'membership-history-error'));
+
+    const mBadFields = makeMatch({
+      commonPlayerMode: 'explicit',
+      membershipHistory: [
+        { id: '', playerId: 'a1', action: 'bogus-action' as MatchMembershipEvent['action'], effectiveAfterDeliveryCount: 0, recordedAt: 1 },
+      ],
+    });
+    const rBadFields = computeInnings(mBadFields.inningsMeta[1], [ball], mBadFields.sideA, mBadFields.config, {}, undefined, 0, { match: mBadFields });
+    assert.equal(rBadFields.hasBlockingValidationErrors, true);
+    assert.ok((rBadFields.validationIssues?.filter((i) => i.code === 'membership-history-error').length ?? 0) >= 2);
+
+    // invalid effectiveAfterDeliveryCount -> blocking error preserved from CP-1
+    const mBadCount = makeMatch({
+      commonPlayerMode: 'explicit',
+      membershipHistory: [
+        makeMembershipEvent('bad-cnt', 'a3', 'add-side', -2, { sideId: 'B' }),
+      ],
+    });
+    const rBadCount = computeInnings(mBadCount.inningsMeta[1], [ball], mBadCount.sideA, mBadCount.config, {}, undefined, 0, { match: mBadCount });
+    assert.equal(rBadCount.hasBlockingValidationErrors, true);
+    assert.ok(rBadCount.validationIssues?.some((i) => i.code === 'membership-history-error' && i.message.includes('-2')));
+  });
+});
+
+describe('CP-3A Hardening — M1 & M2: Safe handling of blocking errors in computeInnings & refreshMatchSummary', () => {
+  it('35. preserves provisional diagnostic totals and blocking errors in computeInnings without downgrading issues (M2)', () => {
+    const match = makeMatch({ commonPlayerMode: 'explicit' });
+    const res = computeInnings(
+      match.inningsMeta[1],
+      [makeBall(1, { batRuns: 4, battingSideId: 'A' })], // partial explicit side
+      match.sideA,
+      match.config,
+      {},
+      undefined,
+      0,
+      { match }
+    );
+    assert.equal(res.totalRuns, 4);
+    assert.equal(res.legalBalls, 1);
+    assert.equal(res.hasBlockingValidationErrors, true);
+    assert.ok(res.validationIssues?.some((i) => i.code === 'partial-explicit-sides' && i.severity === 'error'));
+  });
+
+  it('36. guards refreshMatchSummary at runtime against overwriting stored summary/status/result when either innings fails validation (M1)', async () => {
+    let storedMatch: Match | undefined;
+    let storedDeliveries: DeliveryEvent[] = [];
+    let putCount = 0;
+
+    const origGet = db.matches.get.bind(db.matches);
+    const origPut = db.matches.put.bind(db.matches);
+    const origWhere = db.deliveries.where.bind(db.deliveries);
+
+    (db.matches as { get: typeof db.matches.get }).get = (async (id: string) =>
+      storedMatch && storedMatch.id === id
+        ? structuredClone(storedMatch)
+        : undefined) as unknown as typeof db.matches.get;
+    (db.matches as { put: typeof db.matches.put }).put = (async (m: Match) => {
+      putCount += 1;
+      storedMatch = structuredClone(m);
+      return m.id;
+    }) as unknown as typeof db.matches.put;
+    (db.deliveries as { where: typeof db.deliveries.where }).where = (() => ({
+      equals: (matchId: string) => ({
+        toArray: async () => structuredClone(storedDeliveries.filter((d) => d.matchId === matchId)),
+      }),
+    })) as unknown as typeof db.deliveries.where;
+
+    try {
+      const baseMatch = makeMatch({
+        commonPlayerMode: 'explicit',
+        config: makeConfig({ ballsPerOver: 2, oversPerInnings: 1 }),
+        inningsMeta: {
+          1: {
+            inningsNumber: 1,
+            battingSideId: 'A',
+            bowlingSideId: 'B',
+            openerStrikerId: 'a1',
+            openerNonStrikerId: 'a2',
+            openingBowlerId: 'b1',
+            startedAt: 1000,
+          },
+          2: {
+            inningsNumber: 2,
+            battingSideId: 'B',
+            bowlingSideId: 'A',
+            openerStrikerId: 'b1',
+            openerNonStrikerId: 'b2',
+            openingBowlerId: 'a1',
+            target: 5,
+            startedAt: 2000,
+          },
+        },
+      });
+      storedMatch = baseMatch;
+      storedDeliveries = [
+        makeBall(1, { inningsNumber: 1, batRuns: 2, battingSideId: 'A', bowlingSideId: 'B' }),
+        makeBall(2, { inningsNumber: 1, batRuns: 2, battingSideId: 'A', bowlingSideId: 'B' }),
+        makeBall(3, { inningsNumber: 2, strikerId: 'b1', nonStrikerId: 'b2', bowlerId: 'a1', batRuns: 1, battingSideId: 'B', bowlingSideId: 'A' }),
+      ];
+
+      // 1. Valid refresh succeeds and persists summary/status.
+      const validOut = await refreshMatchSummary(baseMatch.id);
+      assert.equal(putCount, 1);
+      assert.equal(validOut?.summary?.innings1?.runs, 4);
+      assert.equal(validOut?.summary?.innings2?.runs, 1);
+      assert.equal(validOut?.status, 'live');
+      const lastGoodSnapshot = structuredClone(storedMatch);
+
+      // 2. Innings 1 blocking issue prevents summary/status/result persistence.
+      storedDeliveries = [
+        makeBall(1, { inningsNumber: 1, batRuns: 6, battingSideId: 'A' }), // partial invalid!
+        makeBall(2, { inningsNumber: 1, batRuns: 2, battingSideId: 'A', bowlingSideId: 'B' }),
+        makeBall(3, { inningsNumber: 2, strikerId: 'b1', nonStrikerId: 'b2', bowlerId: 'a1', batRuns: 1, battingSideId: 'B', bowlingSideId: 'A' }),
+      ];
+      const blockedInn1 = await refreshMatchSummary(baseMatch.id);
+      assert.equal(putCount, 1);
+      assert.deepEqual(storedMatch, lastGoodSnapshot);
+      assert.deepEqual(blockedInn1, lastGoodSnapshot);
+
+      // 3. Innings 2 blocking issue prevents summary/status/result persistence (no partial Inn 1 update).
+      storedDeliveries = [
+        makeBall(1, { inningsNumber: 1, batRuns: 4, battingSideId: 'A', bowlingSideId: 'B' }),
+        makeBall(2, { inningsNumber: 1, batRuns: 2, battingSideId: 'A', bowlingSideId: 'B' }),
+        makeBall(3, { inningsNumber: 2, strikerId: 'b1', nonStrikerId: 'b2', bowlerId: 'a1', batRuns: 6, bowlingSideId: 'A' }), // partial invalid!
+      ];
+      const blockedInn2 = await refreshMatchSummary(baseMatch.id);
+      assert.equal(putCount, 1);
+      assert.deepEqual(storedMatch, lastGoodSnapshot);
+      assert.deepEqual(blockedInn2, lastGoodSnapshot);
+
+      // 4. Subsequent valid refresh succeeds and updates stored summary/status/result cleanly.
+      storedDeliveries = [
+        makeBall(1, { inningsNumber: 1, batRuns: 4, battingSideId: 'A', bowlingSideId: 'B' }),
+        makeBall(2, { inningsNumber: 1, batRuns: 2, battingSideId: 'A', bowlingSideId: 'B' }),
+        makeBall(3, { inningsNumber: 2, strikerId: 'b1', nonStrikerId: 'b2', bowlerId: 'a1', batRuns: 6, battingSideId: 'B', bowlingSideId: 'A' }),
+        makeBall(4, { inningsNumber: 2, strikerId: 'b1', nonStrikerId: 'b2', bowlerId: 'a1', batRuns: 2, battingSideId: 'B', bowlingSideId: 'A' }),
+      ];
+      const recovered = await refreshMatchSummary(baseMatch.id);
+      assert.equal(putCount, 2);
+      assert.equal(recovered?.summary?.innings1?.runs, 6);
+      assert.equal(recovered?.summary?.innings2?.runs, 8);
+      assert.equal(recovered?.status, 'completed');
+      assert.ok(recovered?.result?.summary.includes('won'));
+    } finally {
+      (db.matches as { get: typeof db.matches.get }).get = origGet;
+      (db.matches as { put: typeof db.matches.put }).put = origPut;
+      (db.deliveries as { where: typeof db.deliveries.where }).where = origWhere;
+    }
   });
 });

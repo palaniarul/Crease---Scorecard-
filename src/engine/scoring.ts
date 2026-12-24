@@ -83,6 +83,100 @@ const FORCED_BOWLER_REPLACEMENT_REASONS = new Set<string>([
   'unable-to-continue',
 ]);
 
+const VALID_MEMBERSHIP_ACTIONS = new Set<string>([
+  'add-side',
+  'activate-side',
+  'deactivate-side',
+  'promote-common',
+  'remove',
+]);
+
+interface MembershipHistoryShapeResult {
+  canReplaySafely: boolean;
+  issues: CommonPlayerScoringIssue[];
+}
+
+/**
+ * Runtime shape guard for `match.membershipHistory` (M3).
+ * - `undefined` (absent) and valid arrays are permitted to replay normally.
+ * - Non-array values (including `null`, strings, numbers, plain objects) and
+ *   arrays containing non-object entries fail closed with structured blocking
+ *   errors and prevent `sortMembershipEvents` from throwing a TypeError.
+ * - Object entries with missing/blank `id`/`playerId` or unknown `action` emit
+ *   structured blocking errors while still letting CP-1 replay valid entries.
+ */
+function validateMembershipHistoryShape(
+  rawHistory: unknown,
+  delivery?: Pick<DeliveryEvent, 'id' | 'sequence'>
+): MembershipHistoryShapeResult {
+  if (rawHistory === undefined) {
+    return { canReplaySafely: true, issues: [] };
+  }
+
+  if (!Array.isArray(rawHistory)) {
+    return {
+      canReplaySafely: false,
+      issues: [
+        {
+          severity: 'error',
+          code: 'membership-history-error',
+          ...(delivery ? { deliveryId: delivery.id, sequence: delivery.sequence } : {}),
+          message: `Match membershipHistory is malformed (expected an array, received ${
+            rawHistory === null ? 'null' : typeof rawHistory
+          }).`,
+        },
+      ],
+    };
+  }
+
+  const issues: CommonPlayerScoringIssue[] = [];
+  let canReplaySafely = true;
+
+  for (let i = 0; i < rawHistory.length; i += 1) {
+    const entry: unknown = rawHistory[i];
+    if (entry === null || typeof entry !== 'object' || Array.isArray(entry)) {
+      canReplaySafely = false;
+      issues.push({
+        severity: 'error',
+        code: 'membership-history-error',
+        ...(delivery ? { deliveryId: delivery.id, sequence: delivery.sequence } : {}),
+        message: `Match membershipHistory entry at index ${i} is malformed (expected an object).`,
+      });
+      continue;
+    }
+
+    const rec = entry as Record<string, unknown>;
+    if (typeof rec.id !== 'string' || rec.id.trim() === '') {
+      issues.push({
+        severity: 'error',
+        code: 'membership-history-error',
+        ...(delivery ? { deliveryId: delivery.id, sequence: delivery.sequence } : {}),
+        message: `Match membershipHistory entry at index ${i} is missing a valid non-empty string id.`,
+      });
+    }
+    if (typeof rec.playerId !== 'string' || rec.playerId.trim() === '') {
+      issues.push({
+        severity: 'error',
+        code: 'membership-history-error',
+        ...(delivery ? { deliveryId: delivery.id, sequence: delivery.sequence } : {}),
+        message: `Match membershipHistory entry at index ${i} is missing a valid non-empty string playerId.`,
+      });
+    }
+    if (typeof rec.action !== 'string' || !VALID_MEMBERSHIP_ACTIONS.has(rec.action)) {
+      issues.push({
+        severity: 'error',
+        code: 'membership-history-error',
+        ...(delivery ? { deliveryId: delivery.id, sequence: delivery.sequence } : {}),
+        message: `Match membershipHistory entry at index ${i} has an invalid action "${String(
+          rec.action
+        )}".`,
+      });
+    }
+  }
+
+  return { canReplaySafely, issues };
+}
+
 /**
  * Runtime-safe wrapper around CP-1 `resolveDeliverySides`.
  * Guards against malformed non-string values (e.g., `null`, numbers, objects)
@@ -830,6 +924,16 @@ export function computeInnings(
     : 0;
   const validationIssues: CommonPlayerScoringIssue[] = [];
   const seenMembershipIssueKeys = new Set<string>();
+  const membershipShape =
+    match && (cpEnabled || (match.membershipHistory !== undefined && !Array.isArray(match.membershipHistory)))
+      ? validateMembershipHistoryShape(match.membershipHistory)
+      : { canReplaySafely: true, issues: [] as CommonPlayerScoringIssue[] };
+  for (const shapeIssue of membershipShape.issues) {
+    const key = `shape:${shapeIssue.message}`;
+    if (seenMembershipIssueKeys.has(key)) continue;
+    seenMembershipIssueKeys.add(key);
+    validationIssues.push(shapeIssue);
+  }
   const validatedPriorDeliveries: DeliveryEvent[] = [];
   if (match && priorInningsEvents.length > 0) {
     for (const priorEv of priorInningsEvents) {
@@ -1006,23 +1110,24 @@ export function computeInnings(
 
     // CP-3A membership replay & delivery eligibility validation (read-only; never mutates match or events).
     if (match && cpEnabled) {
-      const snapshot = getMembershipStateAtDeliveryCount(match, deliveryCountBefore);
-      for (const mIssue of snapshot.issues) {
-        const key = `${mIssue.eventId}:${mIssue.code}`;
-        if (seenMembershipIssueKeys.has(key)) continue;
-        seenMembershipIssueKeys.add(key);
-        validationIssues.push({
-          severity: mIssue.severity,
-          code: 'membership-history-error',
-          deliveryId: event.id,
-          sequence: event.sequence,
-          playerId: mIssue.playerId,
-          sideId: mIssue.sideId,
-          message: mIssue.message,
-        });
-      }
+      if (membershipShape.canReplaySafely) {
+        const snapshot = getMembershipStateAtDeliveryCount(match, deliveryCountBefore);
+        for (const mIssue of snapshot.issues) {
+          const key = `${mIssue.eventId}:${mIssue.code}`;
+          if (seenMembershipIssueKeys.has(key)) continue;
+          seenMembershipIssueKeys.add(key);
+          validationIssues.push({
+            severity: mIssue.severity,
+            code: 'membership-history-error',
+            deliveryId: event.id,
+            sequence: event.sequence,
+            playerId: mIssue.playerId,
+            sideId: mIssue.sideId,
+            message: mIssue.message,
+          });
+        }
 
-      if (sideRes && sideRes.valid) {
+        if (sideRes && sideRes.valid) {
         const candidateStrikerId =
           event.strikerId && !outPlayers.has(event.strikerId)
             ? event.strikerId
@@ -1119,16 +1224,14 @@ export function computeInnings(
         const isOverEndingOnThisBall =
           !isRetirementOnly && isLegalDelivery(event, config) && (legalBalls + 1) % bpo === 0;
         const currentOverInProgress = overMap.has(Math.floor(legalBalls / bpo) + 1);
-        const currentUnfinishedOverBowlerId = forcedReplacementCommitted
-          ? null
-          : !isRetirementOnly &&
-              pendingIncomingBatterId &&
-              !isOverEndingOnThisBall &&
-              effCandidateBowler
-            ? effCandidateBowler
-            : !wasAwaitingNewBowler && currentOverInProgress && enteringBowlerId
-              ? enteringBowlerId
-              : null;
+        const currentUnfinishedOverBowlerId =
+          forcedReplacementCommitted || isOverEndingOnThisBall
+            ? null
+            : !isRetirementOnly && pendingIncomingBatterId && effCandidateBowler
+              ? effCandidateBowler
+              : !wasAwaitingNewBowler && currentOverInProgress && enteringBowlerId
+                ? enteringBowlerId
+                : null;
 
         if (!isRetirementOnly) {
           const priorValidatedForQuota = [
@@ -1235,6 +1338,7 @@ export function computeInnings(
                 : `Player "${pendingIncomingBatterId}" is committed to an unfinished over and cannot enter batting until an explicit replacement bowler is selected.`,
             });
           }
+        }
         }
       }
       void wasAwaitingNewBatter;
@@ -1694,7 +1798,7 @@ export function computeInnings(
   if (strikerId) battedOrOutOrRetired.add(strikerId);
   if (nonStrikerId) battedOrOutOrRetired.add(nonStrikerId);
   const availableBattingRoster =
-    match && cpEnabled
+    match && cpEnabled && membershipShape.canReplaySafely
       ? getEligibleRosterForSideAtDeliveryCount(match, meta.battingSideId, bowledCountSoFar)
       : uniqueBattingPlayerIds;
   const availableFreshBatters = availableBattingRoster.filter((id) => !battedOrOutOrRetired.has(id));
@@ -1972,7 +2076,8 @@ export function computeAllPlayerCareerStats(
           match.config,
           playerNameMap,
           undefined,
-          getExternalFieldingPenaltyRuns(matchDeliveries, 1)
+          getExternalFieldingPenaltyRuns(matchDeliveries, 1),
+          { match }
         )
       : undefined;
 
@@ -1985,7 +2090,8 @@ export function computeAllPlayerCareerStats(
           match.config,
           playerNameMap,
           inn1Computed ? inn1Computed.totalRuns + 1 : undefined,
-          getExternalFieldingPenaltyRuns(matchDeliveries, 2)
+          getExternalFieldingPenaltyRuns(matchDeliveries, 2),
+          { match }
         )
       : undefined;
 
@@ -2153,12 +2259,16 @@ export interface ReconstructInningsOptions {
   innings2DeliveryCount?: number;
   /** Optional parent Match context for frozen max-wickets resolution (CP-3A). */
   match?: Match;
+  /** Optional prior-innings deliveries (e.g., Innings 1 deliveries when reconstructing Innings 2) for cross-innings continuity & per-side quota tracking. */
+  priorDeliveries?: readonly DeliveryEvent[];
+  /** Optional complete match deliveries stream used to derive prior-innings context when `priorDeliveries` is omitted. */
+  allMatchDeliveries?: readonly DeliveryEvent[];
 }
 
 export interface ReconstructionResult {
   events: DeliveryEvent[];
   changedDeliveryIds: string[];
-  computed: ComputedInnings;
+  computed: ComputedInningsResult;
   issues: ReconstructionIssue[];
   canAutoApply: boolean;
 }
@@ -2406,6 +2516,19 @@ export function reconstructInningsDeliveries(
   const playerNameMap = options.playerNameMap ?? {};
   const editedIds = options.explicitlyEditedIds ?? new Set<string>();
 
+  // Derive prior-innings context BEFORE filtering old/candidate streams to `meta.inningsNumber` (H1).
+  const priorInningsDeliveries =
+    meta.inningsNumber > 1
+      ? collectPriorInningsDeliveries(meta.inningsNumber, oldRawEvents, options)
+      : [];
+  const reconComputeOptions: ComputeInningsCommonPlayerOptions | undefined =
+    options.match || priorInningsDeliveries.length > 0
+      ? {
+          ...(options.match ? { match: options.match } : {}),
+          ...(meta.inningsNumber > 1 ? { priorDeliveries: priorInningsDeliveries } : {}),
+        }
+      : undefined;
+
   const oldSorted = [...oldRawEvents]
     .filter((e) => e.inningsNumber === meta.inningsNumber)
     .sort((a, b) => a.sequence - b.sequence || a.timestamp - b.timestamp);
@@ -2421,7 +2544,7 @@ export function reconstructInningsDeliveries(
     playerNameMap,
     options.target,
     safeExternalPenalties,
-    options.match ? { match: options.match } : undefined
+    reconComputeOptions
   );
 
   const baselineById = captureBaselineSnapshots(
@@ -2917,7 +3040,7 @@ export function reconstructInningsDeliveries(
     playerNameMap,
     options.target,
     safeExternalPenalties,
-    options.match ? { match: options.match } : undefined
+    reconComputeOptions
   );
 
   // Hard-block edits/deletions making Innings 1 incomplete while Innings 2 already contains deliveries
@@ -2936,7 +3059,9 @@ export function reconstructInningsDeliveries(
     });
   }
 
-  const canAutoApply = !issues.some((i) => i.severity === 'error' || i.severity === 'confirm');
+  const canAutoApply =
+    !issues.some((i) => i.severity === 'error' || i.severity === 'confirm') &&
+    !computed.hasBlockingValidationErrors;
   return {
     events: reconstructedEvents,
     changedDeliveryIds,

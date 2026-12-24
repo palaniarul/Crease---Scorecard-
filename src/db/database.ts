@@ -218,6 +218,12 @@ export async function refreshMatchSummary(
     };
   }
 
+  // M1 safety policy: never overwrite the last valid stored summary, status, result,
+  // or target when either innings fails validation with blocking errors.
+  if (inn1.hasBlockingValidationErrors || inn2?.hasBlockingValidationErrors) {
+    return match;
+  }
+
   let status = match.status;
   let result = match.result;
 
