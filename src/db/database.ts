@@ -530,6 +530,9 @@ function getRemainingEligibleBattersAtCount(
     if (b.isOut) excluded.add(b.playerId);
     if (!effCfg.allowRetiredHurtReturn && b.isRetiredHurt) excluded.add(b.playerId);
   }
+  // Exclude active, non-out batters currently occupying the crease.
+  if (activeInnings.strikerId) excluded.add(activeInnings.strikerId);
+  if (activeInnings.nonStrikerId) excluded.add(activeInnings.nonStrikerId);
   return Array.from(new Set(roster)).filter((id) => !excluded.has(id));
 }
 
@@ -788,6 +791,27 @@ export async function recordDeliveryAtomically(
             issues: [],
           };
         }
+        if (
+          isMidOverReplacement &&
+          enteringBowlerEnteredBatting &&
+          input.manualBowler === true &&
+          persistedReplacementReason !== 'sole-remaining-batter'
+        ) {
+          return {
+            status: 'validation-blocked' as const,
+            error:
+              'Entering batting while committed to an unfinished over requires bowlerReplacementReason "sole-remaining-batter" and an explicit replacement bowler.',
+            issues: [
+              {
+                code: 'bowler-committed-to-unfinished-over',
+                playerId: currentUnfinishedOverBowlerId || undefined,
+                sideId: sideRes.bowlingSideId,
+                message:
+                  'Entering batting while committed to an unfinished over requires bowlerReplacementReason "sole-remaining-batter" and an explicit replacement bowler.',
+              },
+            ],
+          };
+        }
 
         const isPendingManualBatter = Boolean(
           input.manualIncomingBatterId &&
@@ -824,6 +848,7 @@ export async function recordDeliveryAtomically(
           bowlerLegalBallsForSide,
           currentUnfinishedOverBowlerId,
           remainingEligibleBatters,
+          bowlerReplacementReason: persistedReplacementReason,
         });
 
         if (!eligResult.valid) {

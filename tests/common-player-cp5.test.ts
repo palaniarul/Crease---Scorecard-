@@ -1432,7 +1432,7 @@ describe('CP-5B: Bowler Replacement Reason Persistence via recordDeliveryAtomica
     }
   });
 
-  it('blocks missing reason and surfaces pre-existing DB/engine unfinished-over conflict when departing bowler enters batting', async () => {
+  it('blocks missing reason and persists sole-remaining-batter when departing bowler enters batting via explicit replacement', async () => {
     const matchId = 'm_cp5b_sole';
     const match = makeCpLiveMatch(matchId, {
       commonPlayerIds: ['p4'],
@@ -1501,11 +1501,8 @@ describe('CP-5B: Bowler Replacement Reason Persistence via recordDeliveryAtomica
     assert.equal(blocked.status, 'validation-blocked');
     assert.match(blocked.error, /bowlerReplacementReason/i);
 
-    // Pre-existing DB/engine gap (out of CP-5B scope to modify): even when manualBowler=true,
-    // replacement bowlerId='p5', and bowlerReplacementReason='sole-remaining-batter' are passed,
-    // recordDeliveryAtomically still forwards currentUnfinishedOverBowlerId='p4' to
-    // validateCommonPlayerDeliveryEligibility / computeInnings, which reject p4 entering batting.
-    const withReason = await recordDeliveryAtomically({
+    // Valid explicit sole-remaining-batter handover now succeeds end-to-end and persists on DeliveryEvent
+    const saved = await recordDeliveryAtomically({
       matchId,
       expectedInningsNumber: 1,
       strikerId: 'p4',
@@ -1519,18 +1516,17 @@ describe('CP-5B: Bowler Replacement Reason Persistence via recordDeliveryAtomica
       extraRuns: 0,
       playerNameMap: PLAYER_NAME_MAP,
     });
-    assert.equal(withReason.status, 'validation-blocked');
-    assert.ok(
-      withReason.issues.some(
-        (i) =>
-          i.code === 'bowler-committed-to-unfinished-over' ||
-          i.code === 'sole-remaining-batter-requires-bowler-replacement'
-      ),
-      `Expected unfinished-over conflict issue, got: ${JSON.stringify(withReason.issues)}`
+    assert.equal(
+      saved.status,
+      'saved',
+      saved.status !== 'saved' ? `Unexpected ${saved.status}: ${'error' in saved ? saved.error : ''}` : undefined
     );
+    const stored = await db.deliveries.get(saved.delivery.id);
+    assert.equal(stored?.bowlerId, 'p5');
+    assert.equal(stored?.bowlerReplacementReason, 'sole-remaining-batter');
 
-    // Failed validation leaves both deliveries and membershipHistory untouched
-    assert.equal(await db.deliveries.where('matchId').equals(matchId).count(), 1);
+    // Original completed delivery retains original bowler attribution; membershipHistory stays untouched
+    assert.equal((await db.deliveries.get(firstBall.id))?.bowlerId, 'p4');
     const storedMatch = await db.matches.get(matchId);
     assert.equal(storedMatch?.membershipHistory?.length, 2);
   });

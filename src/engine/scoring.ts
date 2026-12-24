@@ -1218,12 +1218,22 @@ export function computeInnings(
           (id) => !excludedForRemaining.has(id)
         );
 
-        // Only treat enteringBowlerId as still committed when no explicit forced replacement occurred on this ball.
+        // Only treat enteringBowlerId as still committed when no valid explicit forced replacement occurred on this ball.
+        // When the departing bowler enters batting, require exact 'sole-remaining-batter' and no other remaining eligible batter.
+        const isValidSoleRemainingHandover = Boolean(
+          isMidOverReplacement &&
+            event.manualBowler === true &&
+            effCandidateBowler !== enteringBowlerId &&
+            event.bowlerReplacementReason === 'sole-remaining-batter' &&
+            remainingEligibleBatters.length === 0
+        );
         const forcedReplacementCommitted = Boolean(
           isMidOverReplacement &&
             event.manualBowler === true &&
             effCandidateBowler !== enteringBowlerId &&
-            hasValidForcedReason
+            (enteringBowlerEnteredBatting
+              ? isValidSoleRemainingHandover
+              : hasValidForcedReason)
         );
         const isOverEndingOnThisBall =
           !isRetirementOnly && isLegalDelivery(event, config) && (legalBalls + 1) % bpo === 0;
@@ -1270,6 +1280,7 @@ export function computeInnings(
             bowlerLegalBallsForSide,
             currentUnfinishedOverBowlerId,
             remainingEligibleBatters,
+            bowlerReplacementReason: event.bowlerReplacementReason,
           });
           for (const issue of eligResult.issues) {
             validationIssues.push({
@@ -2979,11 +2990,20 @@ function validateCommonPlayerDeliveryForReplay(params: {
         (id) => !excludedForRemaining.has(id)
       );
 
+      const isValidSoleRemainingHandover = Boolean(
+        isMidOverReplacement &&
+          event.manualBowler === true &&
+          effCandidateBowler !== enteringBowlerId &&
+          event.bowlerReplacementReason === 'sole-remaining-batter' &&
+          remainingEligibleBatters.length === 0
+      );
       forcedReplacementCommitted = Boolean(
         isMidOverReplacement &&
           event.manualBowler === true &&
           effCandidateBowler !== enteringBowlerId &&
-          hasValidForcedReason
+          (enteringBowlerEnteredBatting
+            ? isValidSoleRemainingHandover
+            : hasValidForcedReason)
       );
       const isOverEndingOnThisBall =
         !isRetirementOnly && isLegalDelivery(event, config) && (legalBalls + 1) % bpo === 0;
@@ -3025,6 +3045,7 @@ function validateCommonPlayerDeliveryForReplay(params: {
           bowlerLegalBallsForSide,
           currentUnfinishedOverBowlerId,
           remainingEligibleBatters,
+          bowlerReplacementReason: event.bowlerReplacementReason,
         });
         for (const eligIssue of eligResult.issues) {
           hasBlockingError = true;

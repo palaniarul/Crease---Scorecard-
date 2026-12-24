@@ -993,3 +993,456 @@ describe('CP-4 — Frozen maxWicketsAtStart, edit/delete parity, undo boundary &
     assert.equal('commonPlayerMode' in stored2, false);
   });
 });
+
+describe('CP-4 Corrective Follow-up: Sole-Remaining-Batter Unfinished-Over Replacement (Real Dexie v2)', () => {
+  function makeSoleRemainingMatch(
+    overrides: Partial<Match> & { sideAIds?: string[]; sideBIds?: string[] } = {}
+  ): Match {
+    const { sideAIds = ['a1', 'a2', 'cp1'], sideBIds = ['b1', 'cp1'], ...rest } = overrides;
+    const config = rest.config ?? makeConfig({ oversPerInnings: 2, ballsPerOver: 6, playersPerSide: sideAIds.length });
+    return makeCpMatch({
+      id: rest.id ?? 'm_cp4_sole',
+      config,
+      sideA: {
+        id: 'sideA',
+        name: 'Alpha',
+        shortCode: 'ALP',
+        accentColor: '#0E6B47',
+        playerIds: sideAIds,
+      },
+      sideB: {
+        id: 'sideB',
+        name: 'Beta',
+        shortCode: 'BET',
+        accentColor: '#1D4ED8',
+        playerIds: sideBIds,
+      },
+      commonPlayerIds: ['cp1'],
+      membershipHistory: [],
+      inningsMeta: {
+        1: {
+          inningsNumber: 1,
+          battingSideId: 'sideA',
+          bowlingSideId: 'sideB',
+          openerStrikerId: 'a1',
+          openerNonStrikerId: 'a2',
+          openingBowlerId: 'cp1',
+          maxWicketsAtStart: computeMaxWicketsFromConfig(config, sideAIds.length),
+          startedAt: 1000,
+        },
+      },
+      ...rest,
+    });
+  }
+
+  it('C1. allows sole remaining eligible CP to enter batting via explicit replacement bowler (excluding active non-out batter), preserves attribution, over continuity, wides/no-balls, and quotas', async () => {
+    const config = makeConfig({ oversPerInnings: 2, ballsPerOver: 6, maxOversPerBowler: 2, noBallPenalty: 1, playersPerSide: 3 });
+    const match = makeSoleRemainingMatch({ id: 'm_cp4_sole_ok', config });
+    await resetRealDb([match]);
+
+    // Ball 1: cp1 bowls a legal ball (dot)
+    const b1 = await recordDeliveryAtomically({
+      matchId: match.id,
+      strikerId: 'a1',
+      nonStrikerId: 'a2',
+      bowlerId: 'cp1',
+      batRuns: 0,
+      extraRuns: 0,
+    });
+    assert.equal(b1.status, 'saved');
+
+    // Ball 2: cp1 bowls a wide (illegal; must NOT count as legal ball or consume quota)
+    const b2 = await recordDeliveryAtomically({
+      matchId: match.id,
+      strikerId: 'a1',
+      nonStrikerId: 'a2',
+      bowlerId: 'cp1',
+      batRuns: 0,
+      extraType: 'wide',
+      extraRuns: 0,
+    });
+    assert.equal(b2.status, 'saved');
+
+    // Ball 3: cp1 takes a1's wicket (2 legal balls bowled, over 1 unfinished; a2 is active non-out, cp1 is SOLE remaining eligible batter)
+    const b3 = await recordDeliveryAtomically({
+      matchId: match.id,
+      strikerId: 'a1',
+      nonStrikerId: 'a2',
+      bowlerId: 'cp1',
+      batRuns: 0,
+      extraRuns: 0,
+      wicket: { dismissalType: 'bowled', dismissedPlayerId: 'a1' },
+    });
+    assert.equal(b3.status, 'saved');
+
+    // Handover ball 4: cp1 enters batting as striker, b1 explicitly replaces cp1 mid-over with 'sole-remaining-batter'
+    const handover = await recordDeliveryAtomically({
+      matchId: match.id,
+      strikerId: 'cp1',
+      nonStrikerId: 'a2',
+      bowlerId: 'b1',
+      manualBowler: true,
+      bowlerReplacementReason: 'sole-remaining-batter',
+      manualIncomingBatterId: 'cp1',
+      manualIncomingBatterEnd: 'striker',
+      batRuns: 1,
+      extraRuns: 0,
+    });
+    assert.equal(
+      handover.status,
+      'saved',
+      handover.status !== 'saved' ? `Expected saved, got ${handover.status}: ${'error' in handover ? handover.error : ''}` : undefined
+    );
+    if (handover.status !== 'saved') return;
+    assert.equal(handover.delivery.bowlerId, 'b1');
+    assert.equal(handover.delivery.bowlerReplacementReason, 'sole-remaining-batter');
+
+    // Ball 5 (no-ball by b1; illegal, must NOT restart over or count as legal)
+    const nb = await recordDeliveryAtomically({
+      matchId: match.id,
+      strikerId: 'a2',
+      nonStrikerId: 'cp1',
+      bowlerId: 'b1',
+      batRuns: 0,
+      extraType: 'no-ball',
+      extraRuns: 0,
+    });
+    assert.equal(nb.status, 'saved');
+
+    // Remaining 3 legal balls by b1 complete over 1 (2 legal by cp1 + 4 legal by b1 = 6)
+    for (let k = 0; k < 3; k++) {
+      const r = await recordDeliveryAtomically({
+        matchId: match.id,
+        strikerId: 'a2',
+        nonStrikerId: 'cp1',
+        bowlerId: 'b1',
+        batRuns: 0,
+        extraRuns: 0,
+      });
+      assert.equal(r.status, 'saved');
+    }
+
+    const all = await getAllDeliveriesSorted(match.id);
+    assert.equal(all.length, 8);
+    // Completed deliveries 1..3 retain original bowler attribution (cp1)
+    assert.deepEqual(all.slice(0, 3).map((d) => d.bowlerId), ['cp1', 'cp1', 'cp1']);
+    assert.deepEqual(all.slice(3).map((d) => d.bowlerId), ['b1', 'b1', 'b1', 'b1', 'b1']);
+    assert.equal(all[3].bowlerReplacementReason, 'sole-remaining-batter');
+
+    const stored = (await db.matches.get(match.id))!;
+    assert.deepEqual(stored.membershipHistory ?? [], []);
+
+    const inn1 = computeInnings(
+      stored.inningsMeta[1]!,
+      all,
+      getMatchSidesForInnings(stored, 1).battingSide,
+      stored.config,
+      {},
+      undefined,
+      0,
+      { match: stored }
+    );
+    assert.equal(inn1.hasBlockingValidationErrors, undefined);
+    assert.equal(inn1.overs.length, 1);
+    assert.equal(inn1.overs[0].overNumber, 1);
+    assert.equal(inn1.overs[0].legalBalls, 6);
+    assert.deepEqual(inn1.overs[0].bowlerIds, ['cp1', 'b1']);
+    assert.equal(inn1.bowlingStats.find((s) => s.playerId === 'cp1')?.legalBalls, 2);
+    assert.equal(inn1.bowlingStats.find((s) => s.playerId === 'cp1')?.wides, 1);
+    assert.equal(inn1.bowlingStats.find((s) => s.playerId === 'b1')?.legalBalls, 4);
+    assert.equal(inn1.bowlingStats.find((s) => s.playerId === 'b1')?.noBalls, 1);
+    assert.equal(inn1.extras.wides, 1);
+    assert.equal(inn1.extras.noBalls, 1);
+  });
+
+  it('C2. rejects sole-remaining-batter handover when another eligible incoming batter remains (DB, computeInnings, and reconstructInningsDeliveries)', async () => {
+    const match = makeSoleRemainingMatch({
+      id: 'm_cp4_sole_not_sole',
+      sideAIds: ['a1', 'a2', 'a3', 'cp1'],
+      sideBIds: ['b1', 'cp1'],
+    });
+    await resetRealDb([match]);
+
+    const b1 = await recordDeliveryAtomically({
+      matchId: match.id,
+      strikerId: 'a1',
+      nonStrikerId: 'a2',
+      bowlerId: 'cp1',
+      batRuns: 0,
+      extraRuns: 0,
+      wicket: { dismissalType: 'bowled', dismissedPlayerId: 'a1' },
+    });
+    assert.equal(b1.status, 'saved');
+
+    // a3 is still eligible and not out -> cp1 is NOT sole remaining eligible batter
+    const blocked = await recordDeliveryAtomically({
+      matchId: match.id,
+      strikerId: 'cp1',
+      nonStrikerId: 'a2',
+      bowlerId: 'b1',
+      manualBowler: true,
+      bowlerReplacementReason: 'sole-remaining-batter',
+      manualIncomingBatterId: 'cp1',
+      manualIncomingBatterEnd: 'striker',
+      batRuns: 1,
+      extraRuns: 0,
+    });
+    assert.equal(blocked.status, 'validation-blocked');
+    assert.equal(await db.deliveries.where('matchId').equals(match.id).count(), 1);
+
+    // applyMembershipChangeAtomically also excludes active non-out batter a2 while keeping a3
+    const memBlocked = await applyMembershipChangeAtomically({
+      matchId: match.id,
+      events: [{ playerId: 'cp1', sideId: 'sideB', action: 'deactivate-side' }],
+      forcedException: {
+        reason: 'sole-remaining-batter',
+        replacementBowlerId: 'b1',
+        explicitlySelectedByScorer: true,
+      },
+    });
+    assert.equal(memBlocked.status, 'validation-blocked');
+
+    // Direct engine check: computeInnings & reconstructInningsDeliveries must also block
+    const existing = await getAllDeliveriesSorted(match.id);
+    const badBall: DeliveryEvent = {
+      id: 'd_bad_sole',
+      matchId: match.id,
+      inningsNumber: 1,
+      sequence: 2,
+      timestamp: 2000,
+      strikerId: 'cp1',
+      nonStrikerId: 'a2',
+      bowlerId: 'b1',
+      manualBowler: true,
+      bowlerReplacementReason: 'sole-remaining-batter',
+      batRuns: 1,
+      extraRuns: 0,
+      battingSideId: 'sideA',
+      bowlingSideId: 'sideB',
+    };
+    const stored = (await db.matches.get(match.id))!;
+    const inn = computeInnings(
+      stored.inningsMeta[1]!,
+      [...existing, badBall],
+      getMatchSidesForInnings(stored, 1).battingSide,
+      stored.config,
+      {},
+      undefined,
+      0,
+      { match: stored }
+    );
+    assert.equal(inn.hasBlockingValidationErrors, true);
+    assert.ok(inn.validationIssues?.some((i) => i.code === 'bowler-committed-to-unfinished-over'));
+
+    const recon = reconstructInningsDeliveries(
+      stored.inningsMeta[1]!,
+      existing,
+      [...existing, badBall],
+      getMatchSidesForInnings(stored, 1).battingSide,
+      stored.config,
+      { match: stored, editedSequence: 2, explicitlyEditedIds: new Set(['d_bad_sole']) }
+    );
+    assert.equal(recon.canAutoApply, false);
+    assert.ok(recon.issues.some((i) => i.code === 'bowler-committed-to-unfinished-over'));
+  });
+
+  it('C3. rejects missing reason, wrong reasons, missing/implicit/ineligible replacement bowler, departing bowler continuing, and preserves quota enforcement', async () => {
+    const config = makeConfig({ oversPerInnings: 2, ballsPerOver: 6, maxOversPerBowler: 1, playersPerSide: 3 });
+    const match = makeSoleRemainingMatch({
+      id: 'm_cp4_sole_guards',
+      config,
+      sideAIds: ['a1', 'a2', 'cp1'],
+      sideBIds: ['b1', 'cp1'],
+    });
+    await resetRealDb([match]);
+
+    const b1 = await recordDeliveryAtomically({
+      matchId: match.id,
+      strikerId: 'a1',
+      nonStrikerId: 'a2',
+      bowlerId: 'cp1',
+      batRuns: 0,
+      extraRuns: 0,
+      wicket: { dismissalType: 'bowled', dismissedPlayerId: 'a1' },
+    });
+    assert.equal(b1.status, 'saved');
+
+    const baseAttempt = {
+      matchId: match.id,
+      strikerId: 'cp1',
+      nonStrikerId: 'a2',
+      bowlerId: 'b1',
+      manualBowler: true,
+      manualIncomingBatterId: 'cp1',
+      manualIncomingBatterEnd: 'striker' as const,
+      batRuns: 1,
+      extraRuns: 0,
+    };
+
+    // Missing reason
+    assert.equal((await recordDeliveryAtomically(baseAttempt)).status, 'validation-blocked');
+    // Wrong reasons (injury, unable-to-continue, manual, bogus)
+    for (const reason of ['injury', 'unable-to-continue', 'manual', 'bogus-reason']) {
+      const r = await recordDeliveryAtomically({
+        ...baseAttempt,
+        bowlerReplacementReason: reason as never,
+      });
+      assert.equal(r.status, 'validation-blocked', `Expected rejection for reason=${reason}`);
+    }
+    // Missing replacement bowler
+    assert.equal(
+      (await recordDeliveryAtomically({ ...baseAttempt, bowlerId: '', bowlerReplacementReason: 'sole-remaining-batter' })).status,
+      'validation-blocked'
+    );
+    // Implicit (manualBowler: false)
+    assert.equal(
+      (await recordDeliveryAtomically({ ...baseAttempt, manualBowler: false, bowlerReplacementReason: 'sole-remaining-batter' })).status,
+      'validation-blocked'
+    );
+    // Ineligible replacement bowler (a2 is not on sideB)
+    assert.equal(
+      (await recordDeliveryAtomically({ ...baseAttempt, bowlerId: 'a2', bowlerReplacementReason: 'sole-remaining-batter' })).status,
+      'validation-blocked'
+    );
+    // Departing bowler attempting to continue bowling while batting
+    assert.equal(
+      (await recordDeliveryAtomically({ ...baseAttempt, bowlerId: 'cp1', bowlerReplacementReason: 'sole-remaining-batter' })).status,
+      'validation-blocked'
+    );
+
+    // No invalid attempt wrote to DB
+    assert.equal(await db.deliveries.where('matchId').equals(match.id).count(), 1);
+
+    // Also verify applyMembershipChangeAtomically succeeds with sole-remaining-batter when a2 is the only active non-out batter
+    const memAllowed = await applyMembershipChangeAtomically({
+      matchId: match.id,
+      events: [{ playerId: 'cp1', sideId: 'sideB', action: 'deactivate-side' }],
+      forcedException: {
+        reason: 'sole-remaining-batter',
+        replacementBowlerId: 'b1',
+        explicitlySelectedByScorer: true,
+      },
+    });
+    assert.equal(memAllowed.status, 'saved');
+  });
+
+  it('C4. rejects replacement bowler who exceeded per-side quota even on sole-remaining-batter handover', async () => {
+    const config = makeConfig({ oversPerInnings: 4, ballsPerOver: 4, maxOversPerBowler: 1, playersPerSide: 3 });
+    const match = makeSoleRemainingMatch({
+      id: 'm_cp4_sole_quota',
+      config,
+      sideAIds: ['a1', 'a2', 'cp1'],
+      sideBIds: ['b1', 'b2', 'cp1'],
+      inningsMeta: {
+        1: {
+          inningsNumber: 1,
+          battingSideId: 'sideA',
+          bowlingSideId: 'sideB',
+          openerStrikerId: 'a1',
+          openerNonStrikerId: 'a2',
+          openingBowlerId: 'b1',
+          maxWicketsAtStart: computeMaxWicketsFromConfig(config, 3),
+          startedAt: 1000,
+        },
+      },
+    });
+    await resetRealDb([match]);
+
+    // Over 1 (4 legal balls) bowled by b1 -> b1 reaches maxOversPerBowler (1) on sideB
+    for (let i = 0; i < 4; i++) {
+      const r = await recordDeliveryAtomically({
+        matchId: match.id,
+        strikerId: 'a1',
+        nonStrikerId: 'a2',
+        bowlerId: 'b1',
+        batRuns: 0,
+        extraRuns: 0,
+      });
+      assert.equal(r.status, 'saved');
+    }
+    // Over 2 (4 legal balls) bowled by b2 so b1 is NOT blocked merely by previous-over rule
+    for (let i = 0; i < 4; i++) {
+      const r = await recordDeliveryAtomically({
+        matchId: match.id,
+        strikerId: 'a1',
+        nonStrikerId: 'a2',
+        bowlerId: 'b2',
+        manualBowler: i === 0,
+        batRuns: 0,
+        extraRuns: 0,
+      });
+      assert.equal(r.status, 'saved');
+    }
+    // Over 3 ball 1 by cp1 takes a1's wicket
+    const w = await recordDeliveryAtomically({
+      matchId: match.id,
+      strikerId: 'a1',
+      nonStrikerId: 'a2',
+      bowlerId: 'cp1',
+      manualBowler: true,
+      batRuns: 0,
+      extraRuns: 0,
+      wicket: { dismissalType: 'bowled', dismissedPlayerId: 'a1' },
+    });
+    assert.equal(w.status, 'saved');
+
+    // Attempted handover to b1 must fail closed specifically with bowler-team-quota-exceeded
+    const blocked = await recordDeliveryAtomically({
+      matchId: match.id,
+      strikerId: 'cp1',
+      nonStrikerId: 'a2',
+      bowlerId: 'b1',
+      manualBowler: true,
+      bowlerReplacementReason: 'sole-remaining-batter',
+      manualIncomingBatterId: 'cp1',
+      manualIncomingBatterEnd: 'striker',
+      batRuns: 0,
+      extraRuns: 0,
+    });
+    assert.equal(blocked.status, 'validation-blocked');
+    assert.ok(blocked.issues.some((i) => i.code === 'bowler-team-quota-exceeded'));
+    assert.equal(await db.deliveries.where('matchId').equals(match.id).count(), 9);
+  });
+
+  it('C5. rolls back both deliveries and matches in real Dexie/IDB when an error is thrown after db.deliveries.put during sole-remaining-batter handover', async () => {
+    const match = makeSoleRemainingMatch({ id: 'm_cp4_sole_rollback' });
+    await resetRealDb([match]);
+
+    const b1 = await recordDeliveryAtomically({
+      matchId: match.id,
+      strikerId: 'a1',
+      nonStrikerId: 'a2',
+      bowlerId: 'cp1',
+      batRuns: 0,
+      extraRuns: 0,
+      wicket: { dismissalType: 'bowled', dismissedPlayerId: 'a1' },
+    });
+    assert.equal(b1.status, 'saved');
+
+    const beforeMatch = await db.matches.get(match.id);
+    const beforeDeliveries = await getAllDeliveriesSorted(match.id);
+
+    await assert.rejects(
+      withFailOnNthMatchPut(1, new Error('simulated post-delivery-put failure'), async () => {
+        await recordDeliveryAtomically({
+          matchId: match.id,
+          strikerId: 'cp1',
+          nonStrikerId: 'a2',
+          bowlerId: 'b1',
+          manualBowler: true,
+          bowlerReplacementReason: 'sole-remaining-batter',
+          manualIncomingBatterId: 'cp1',
+          manualIncomingBatterEnd: 'striker',
+          batRuns: 1,
+          extraRuns: 0,
+        });
+      }),
+      /simulated post-delivery-put failure/
+    );
+
+    const afterMatch = await db.matches.get(match.id);
+    const afterDeliveries = await getAllDeliveriesSorted(match.id);
+    assert.deepEqual(afterDeliveries, beforeDeliveries);
+    assert.deepEqual(afterMatch, beforeMatch);
+  });
+});

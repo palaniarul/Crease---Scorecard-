@@ -120,6 +120,8 @@ export interface DeliveryEligibilityInput {
   currentUnfinishedOverBowlerId?: string | null;
   /** Optional snapshot of remaining eligible batters for sole-remaining-batter detection. */
   remainingEligibleBatters?: readonly string[];
+  /** Explicit replacement reason supplied for a mid-over bowler handover, if any. */
+  bowlerReplacementReason?: BowlerReplacementReason;
 }
 
 export interface EligibilityValidationResult {
@@ -879,21 +881,37 @@ export function validateCommonPlayerDeliveryEligibility(
           : null;
 
     if (conflictingCandidate) {
-      requiresExplicitBowlerReplacement = true;
       const uniqueRemaining = dedupePreserveOrder(input.remainingEligibleBatters ?? []);
       const isSoleRemaining =
         uniqueRemaining.length === 1 && uniqueRemaining[0] === conflictingCandidate;
 
-      issues.push({
-        code: isSoleRemaining
-          ? 'sole-remaining-batter-requires-bowler-replacement'
-          : 'bowler-committed-to-unfinished-over',
-        playerId: conflictingCandidate,
-        sideId: bowlingSideId,
-        message: isSoleRemaining
-          ? `Player "${conflictingCandidate}" is the sole remaining eligible batter and is committed to an unfinished over; an explicit replacement bowler must be selected first.`
-          : `Player "${conflictingCandidate}" is committed to an unfinished over and cannot enter batting until an explicit replacement bowler is selected.`,
-      });
+      // Approved sole-remaining-batter exception: resolves the unfinished-over commitment
+      // only when the departing bowler is entering batting as the sole remaining eligible
+      // batter with an explicit, distinct replacement bowler and exact reason.
+      const isResolvedSoleRemainingReplacement = Boolean(
+        input.isMidOverReplacement &&
+          input.explicitlySelectedByScorer === true &&
+          Boolean(input.bowlerId) &&
+          input.bowlerId !== committedBowler &&
+          !activeBatters.has(input.bowlerId) &&
+          input.bowlerReplacementReason === 'sole-remaining-batter' &&
+          isSoleRemaining &&
+          input.pendingIncomingBatterId !== committedBowler
+      );
+
+      if (!isResolvedSoleRemainingReplacement) {
+        requiresExplicitBowlerReplacement = true;
+        issues.push({
+          code: isSoleRemaining
+            ? 'sole-remaining-batter-requires-bowler-replacement'
+            : 'bowler-committed-to-unfinished-over',
+          playerId: conflictingCandidate,
+          sideId: bowlingSideId,
+          message: isSoleRemaining
+            ? `Player "${conflictingCandidate}" is the sole remaining eligible batter and is committed to an unfinished over; an explicit replacement bowler must be selected first.`
+            : `Player "${conflictingCandidate}" is committed to an unfinished over and cannot enter batting until an explicit replacement bowler is selected.`,
+        });
+      }
     }
   }
 
