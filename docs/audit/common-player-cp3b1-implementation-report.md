@@ -24,10 +24,11 @@
 
 ## 2. Exact Files Modified / Created
 
-Authorized scope only:
+Authorized scope:
 1. **Modified:** `src/engine/scoring.ts`
 2. **Created:** `tests/common-player-cp3b.test.ts`
-3. **Created:** `docs/audit/common-player-cp3b1-implementation-report.md` (this report)
+3. **Modified (owner-approved follow-up):** `tests/common-player-cp3.test.ts` — test #29 assertion updated for the CP-3B-1 `recon.issues` contract
+4. **Created/Updated:** `docs/audit/common-player-cp3b1-implementation-report.md` (this report)
 
 No other files were modified, created, deleted, or reformatted.
 
@@ -100,11 +101,12 @@ All checks below were **actually executed**:
 
 | Check | Command / Tool | Result | Exact Totals |
 | :--- | :--- | :--- | :--- |
-| CP-3B-1 targeted suite | `npx tsx --test tests/common-player-cp3b.test.ts` | **PASS** | 18/18 tests passed (3 suites, 0 failed) |
-| CP-1 + CP-3A suites | `npx tsx --test tests/common-player-cp1.test.ts tests/common-player-cp3.test.ts` | **1 FAIL (Known Contract Transition)** | 62/63 tests passed (19 suites, 1 failed — see §8) |
-| Full test suite (all 15 files) | `npx tsx --test tests/*.test.ts` | **1 FAIL (Same Known Test)** | 249/250 tests passed (69 suites, 1 failed — see §8) |
+| CP-3A + CP-3B-1 affected suites | `npx tsx --test tests/common-player-cp3.test.ts tests/common-player-cp3b.test.ts` | **PASS** | 54/54 tests passed (14 suites, 0 failed) |
+| Full test suite (all 15 files) | `npx tsx --test tests/*.test.ts` | **PASS** | 250/250 tests passed (69 suites, 0 failed) |
 | TypeScript type-check | `lint_applet` (`tsc --noEmit`) | **PASS** | 0 errors |
 | Production Vite build | `compile_applet` (`vite build`) | **PASS** | `Build succeeded - the applet is compiled` |
+
+*(Prior CP-3B-1 run before owner-approved test #29 correction: CP-3B-1 18/18 PASS; CP-1 + CP-3A 62/63 PASS; full suite 249/250 PASS with test #29 failing.)*
 
 ### Not Run / Not Performed
 - Live browser E2E scoring checks (UI untouched in CP-3B-1).
@@ -120,6 +122,7 @@ All checks below were **actually executed**:
 | :--- | :--- | ---: |
 | `src/engine/scoring.ts` | `6cab6fc74b9a0d3587bcdb5023af56fc2d1c311a` | 137,492 |
 | `tests/common-player-cp3b.test.ts` | `bdd442c2149de76102d32eef40633d6d2d1bb922` | 30,875 |
+| `tests/common-player-cp3.test.ts` *(test #29 only)* | `9ebd04852209a8483227a7ea7395b1d8e7cb6df0` | 68,724 |
 
 ### Confirmation of Unchanged Out-of-Scope Files (Verified Exact SHA-1 Match)
 | File | Git Blob SHA-1 | Bytes | Status |
@@ -132,7 +135,6 @@ All checks below were **actually executed**:
 | `tests/common-player-cp1.test.ts` | `e568ed97a0a626262358640315a290be6cd2ac39` | 54,399 | **UNCHANGED** |
 | `tests/backup.test.ts` | `313516f6e7e50561896c421e6aca028974a789ae` | 46,967 | **UNCHANGED** |
 | `tests/phase6.test.ts` | `0df59952454c3859523de8c738ee508d743deb46` | 9,275 | **UNCHANGED** |
-| `tests/common-player-cp3.test.ts` | `6f3d999c659f70c7c4913ef1d4ee90dc6998974c` | 68,593 | **UNCHANGED** |
 | `docs/audit/common-player-cp3a-github-preservation-report.md` | `df207214c6626ab9ba8b79c67cd971fc16812246` | 9,542 | **UNCHANGED** |
 | `docs/audit/common-player-cp3a-final-post-hardening-audit.md` | `623372b65036be655c1db054799f279d4615aaec` | 13,432 | **UNCHANGED** |
 | `docs/audit/common-player-cp3b-readiness-audit.md` | `8885ede78a1b17f837b50bee6f16f60d797148c4` | 27,957 | **UNCHANGED** |
@@ -146,15 +148,10 @@ All checks below were **actually executed**:
 
 ---
 
-## 8. Known Limitations & Unresolved Finding (Requires Owner Decision)
+## 8. Known Limitations & Resolved Transition Notes
 
-1. **Contract transition conflict with CP-3A Test #29 (`tests/common-player-cp3.test.ts:1308–1324`):**
-   - Test #29 executes `reconstructInningsDeliveries(match.inningsMeta[1], [makeBall(1, { battingSideId: 'A' })], [makeBall(1, { battingSideId: 'A' })], match.sideA, match.config, { match })` and asserts:
-     - `assert.equal(recon.issues.length, 0);` *(line 1321 — fails: actual `1`)*
-     - `assert.equal(recon.computed.hasBlockingValidationErrors, true);`
-     - `assert.equal(recon.canAutoApply, false);`
-   - **Root cause:** In CP-3A, blocking CP errors were returned **only** in `recon.computed.validationIssues`, leaving `recon.issues` empty. CP-3B-1 Requirement 3C explicitly mandates exposing blocking CP/attribution errors (including `partial-explicit-sides`) directly in `recon.issues` with `severity: 'error'`, and Section 5.7 explicitly tests that behavior.
-   - **Why test #29 was NOT modified:** `tests/common-player-cp3.test.ts` is strictly out of scope for CP-3B-1, and we must not rewrite/weaken existing tests or hide `partial-explicit-sides` behind `!hasStreamChange`.
-   - **Owner decision needed:** Authorize updating CP-3A test #29 in a follow-up step to assert `recon.issues.some(i => i.code === 'partial-explicit-sides' && i.severity === 'error')` alongside `recon.computed.hasBlockingValidationErrors === true` and `recon.canAutoApply === false` (or specify an alternative contract).
+1. **Resolved — CP-3A Test #29 contract correction (`tests/common-player-cp3.test.ts:1308–1327`):**
+   - Per explicit owner approval, test #29 was updated from asserting the obsolete pre-CP-3B-1 expectation `recon.issues.length === 0` to asserting `recon.issues.some((i) => i.code === 'partial-explicit-sides' && i.severity === 'error')`, while retaining `recon.computed.hasBlockingValidationErrors === true` and `recon.canAutoApply === false`.
+   - Post-update result: **54/54** across CP-3A/CP-3B-1 and **250/250** across all 15 test files pass with zero failures.
 2. **UI Caller Wiring (Out of Scope — CP-4 / CP-5):** `LiveScoringView.tsx` and `EditDeliveryModal.tsx` still omit `{ match }` when calling `reconstructInningsDeliveries`.
 3. **Career Statistics & Team-Wise Attribution (Out of Scope — CP-3B-2):** Not started in this task.

@@ -1305,10 +1305,10 @@ describe('CP-3A Hardening — H1: Reconstruction prior-innings context & canAuto
     assert.equal(recon.canAutoApply, false);
   });
 
-  it('29. sets canAutoApply to false whenever computed.hasBlockingValidationErrors is true even if issues is empty', () => {
+  it('29. surfaces blocking CP validation errors in recon.issues and sets canAutoApply to false', () => {
     const match = makeMatch({ commonPlayerMode: 'explicit' });
     const badBalls = [
-      makeBall(1, { battingSideId: 'A' }), // partial explicit side -> computed blocking error, issues empty!
+      makeBall(1, { battingSideId: 'A' }), // partial explicit side -> blocking error mirrored into recon.issues (CP-3B-1)
     ];
     const recon = reconstructInningsDeliveries(
       match.inningsMeta[1],
@@ -1318,7 +1318,10 @@ describe('CP-3A Hardening — H1: Reconstruction prior-innings context & canAuto
       match.config,
       { match }
     );
-    assert.equal(recon.issues.length, 0);
+    assert.ok(
+      recon.issues.some((i) => i.code === 'partial-explicit-sides' && i.severity === 'error'),
+      'expected partial-explicit-sides error in recon.issues'
+    );
     assert.equal(recon.computed.hasBlockingValidationErrors, true);
     assert.equal(recon.canAutoApply, false);
   });
