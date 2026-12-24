@@ -366,6 +366,25 @@ export const MatchSetupView: React.FC<MatchSetupViewProps> = ({
     setStep('openers');
   };
 
+  const handleOpeningStrikerChange = (nextStrikerId: string) => {
+    setError('');
+    setStrikerId(nextStrikerId);
+    if (nextStrikerId && nonStrikerId === nextStrikerId) {
+      setNonStrikerId('');
+    }
+    if (commonPlayerMode === 'explicit' && nextStrikerId && bowlerId === nextStrikerId) {
+      setBowlerId('');
+    }
+  };
+
+  const handleOpeningNonStrikerChange = (nextNonStrikerId: string) => {
+    setError('');
+    setNonStrikerId(nextNonStrikerId);
+    if (commonPlayerMode === 'explicit' && nextNonStrikerId && bowlerId === nextNonStrikerId) {
+      setBowlerId('');
+    }
+  };
+
   const handleStartMatch = async () => {
     if (submitting) return;
     setError('');
@@ -1055,15 +1074,19 @@ export const MatchSetupView: React.FC<MatchSetupViewProps> = ({
                 </label>
                 <select
                   value={strikerId}
-                  onChange={(e) => setStrikerId(e.target.value)}
+                  onChange={(e) => handleOpeningStrikerChange(e.target.value)}
                   className="w-full min-h-[48px] px-3 rounded-xl bg-[#F4F6F5] dark:bg-[#0B110E] border border-[#DFE4E1] dark:border-[#23302A] text-sm"
                 >
                   <option value="">Select striker...</option>
-                  {battingFirstSide?.playerIds.map((id) => (
-                    <option key={id} value={id}>
-                      {playerMap.get(id)?.name || id}
-                    </option>
-                  ))}
+                  {battingFirstSide?.playerIds.map((id) => {
+                    const isCp = commonPlayerMode === 'explicit' && commonPlayerIds.includes(id);
+                    return (
+                      <option key={id} value={id}>
+                        {playerMap.get(id)?.name || id}
+                        {isCp ? ' (CP)' : ''}
+                      </option>
+                    );
+                  })}
                 </select>
               </div>
 
@@ -1073,17 +1096,21 @@ export const MatchSetupView: React.FC<MatchSetupViewProps> = ({
                 </label>
                 <select
                   value={nonStrikerId}
-                  onChange={(e) => setNonStrikerId(e.target.value)}
+                  onChange={(e) => handleOpeningNonStrikerChange(e.target.value)}
                   className="w-full min-h-[48px] px-3 rounded-xl bg-[#F4F6F5] dark:bg-[#0B110E] border border-[#DFE4E1] dark:border-[#23302A] text-sm"
                 >
                   <option value="">{rulesConfig.lastManBatting ? 'None (solo batting)' : 'Select non-striker...'}</option>
                   {battingFirstSide?.playerIds
                     .filter((id) => id !== strikerId)
-                    .map((id) => (
-                      <option key={id} value={id}>
-                        {playerMap.get(id)?.name || id}
-                      </option>
-                    ))}
+                    .map((id) => {
+                      const isCp = commonPlayerMode === 'explicit' && commonPlayerIds.includes(id);
+                      return (
+                        <option key={id} value={id}>
+                          {playerMap.get(id)?.name || id}
+                          {isCp ? ' (CP)' : ''}
+                        </option>
+                      );
+                    })}
                 </select>
               </div>
             </div>
@@ -1095,7 +1122,10 @@ export const MatchSetupView: React.FC<MatchSetupViewProps> = ({
             </h2>
             <select
               value={bowlerId}
-              onChange={(e) => setBowlerId(e.target.value)}
+              onChange={(e) => {
+                setError('');
+                setBowlerId(e.target.value);
+              }}
               className="w-full min-h-[48px] px-3 rounded-xl bg-[#F4F6F5] dark:bg-[#0B110E] border border-[#DFE4E1] dark:border-[#23302A] text-sm"
             >
               <option value="">Select opening bowler...</option>
