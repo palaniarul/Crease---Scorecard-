@@ -15,6 +15,7 @@ import {
   computeAllPlayerCareerStatsWithDiagnostics,
   computeInnings,
 } from '../src/engine/scoring';
+import { getEligibleRosterForSideAtDeliveryCount } from '../src/engine/commonPlayer';
 import { HistoryStatsView } from '../src/components/HistoryStatsView';
 import { PlayerProfileModal } from '../src/components/PlayerProfileModal';
 import { ScorecardView } from '../src/components/ScorecardView';
@@ -33,6 +34,7 @@ import {
 } from '../src/components/EditDeliveryModal';
 import {
   MatchSetupView,
+  applyCommonPlayersToSides,
   buildInitialCommonPlayerFields,
 } from '../src/components/MatchSetupView';
 import {
@@ -1892,5 +1894,77 @@ describe('CP-5C: Pre-Match Common Player Opt-In & In-Match Membership Controls',
     assert.equal((await db.deliveries.get(ball1.id))?.bowlerId, 'p4');
     assert.equal((await db.matches.get(match.id))!.membershipHistory?.length, 3);
   });
-});
 
+  it('adds explicitly selected pre-match Common Players to both match-only sides without mutating source rosters (Team vs Team & Casual parity)', () => {
+    const raviSource = makeSide('team_ravi', 'Ravi', 'RVI', [
+      'tamizh',
+      'r2',
+      'r3',
+      'r4',
+      'r5',
+      'r6',
+    ]);
+    const avengersSource = makeSide('team_avengers', 'Avengers', 'AVE', [
+      'a1',
+      'a2',
+      'a3',
+      'a4',
+      'a5',
+    ]);
+
+    // Default 'none' leaves both sides untouched even if a player ID is passed in selection
+    const offResult = applyCommonPlayersToSides(raviSource, avengersSource, 'none', ['tamizh']);
+    assert.deepEqual(offResult.sideA.playerIds, ['tamizh', 'r2', 'r3', 'r4', 'r5', 'r6']);
+    assert.deepEqual(offResult.sideB.playerIds, ['a1', 'a2', 'a3', 'a4', 'a5']);
+
+    // Explicit CP shares Tamizh onto Avengers' match-only squad and ignores foreign IDs / duplicates
+    const shared = applyCommonPlayersToSides(raviSource, avengersSource, 'explicit', [
+      'tamizh',
+      'tamizh',
+      'outsider',
+    ]);
+    assert.deepEqual(shared.sideA.playerIds, ['tamizh', 'r2', 'r3', 'r4', 'r5', 'r6']);
+    assert.deepEqual(shared.sideB.playerIds, ['a1', 'a2', 'a3', 'a4', 'a5', 'tamizh']);
+
+    // Source saved-team side arrays are never mutated
+    assert.equal(raviSource.playerIds.length, 6);
+    assert.equal(avengersSource.playerIds.length, 5);
+    assert.equal(avengersSource.playerIds.includes('tamizh'), false);
+
+    // Unchecking Tamizh reverts cleanly to 6 vs 5
+    const unchecked = applyCommonPlayersToSides(raviSource, avengersSource, 'explicit', []);
+    assert.equal(unchecked.sideB.playerIds.length, 5);
+
+    // Resulting match has Tamizh eligible in Avengers' bowling roster at delivery count 0
+    const cpFields = buildInitialCommonPlayerFields(
+      'explicit',
+      ['tamizh'],
+      shared.sideA.playerIds,
+      shared.sideB.playerIds
+    );
+    const match: Match = {
+      ...makeCpLiveMatchFor5C('m_cp5c_shared_sides'),
+      ...cpFields,
+      sideA: shared.sideA,
+      sideB: shared.sideB,
+      tossWinnerSideId: shared.sideA.id,
+      tossDecision: 'bat',
+      battingFirstSideId: shared.sideA.id,
+      inningsMeta: {
+        1: {
+          inningsNumber: 1,
+          battingSideId: shared.sideA.id,
+          bowlingSideId: shared.sideB.id,
+          openerStrikerId: 'tamizh',
+          openerNonStrikerId: 'r2',
+          openingBowlerId: 'a1',
+          maxWicketsAtStart: 5,
+          startedAt: 100,
+        },
+      },
+    };
+    const avengersEligible = getEligibleRosterForSideAtDeliveryCount(match, shared.sideB.id, 0);
+    assert.ok(avengersEligible.includes('tamizh'));
+    assert.equal(avengersEligible.length, 6);
+  });
+});
