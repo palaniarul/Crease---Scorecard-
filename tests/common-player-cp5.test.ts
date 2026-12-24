@@ -5,7 +5,11 @@ import { after, describe, it } from 'node:test';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import type { DeliveryEvent, Match, MatchConfig, MatchSide, Player } from '../src/types/cricket';
-import { db, recordDeliveryAtomically } from '../src/db/database';
+import {
+  applyMembershipChangeAtomically,
+  db,
+  recordDeliveryAtomically,
+} from '../src/db/database';
 import {
   computeAllPlayerCareerStats,
   computeAllPlayerCareerStatsWithDiagnostics,
@@ -27,6 +31,14 @@ import {
   getBowledDeliveryCountBeforeTarget,
   getEditDeliveryEligibleRosters,
 } from '../src/components/EditDeliveryModal';
+import {
+  MatchSetupView,
+  buildInitialCommonPlayerFields,
+} from '../src/components/MatchSetupView';
+import {
+  MembershipSheet,
+  buildPromoteAndAddEvents,
+} from '../src/components/MembershipSheet';
 
 function makePlayer(id: string, name: string, shortName: string): Player {
   return {
@@ -1563,3 +1575,322 @@ describe('CP-5B: Bowler Replacement Reason Persistence via recordDeliveryAtomica
     assert.equal(stored?.bowlerReplacementReason, undefined);
   });
 });
+
+describe('CP-5C: Pre-Match Common Player Opt-In & In-Match Membership Controls', () => {
+  async function resetRealDb(
+    seedMatches: Match[] = [],
+    seedDeliveries: DeliveryEvent[] = []
+  ): Promise<void> {
+    if (!db.isOpen()) {
+      await db.open();
+    }
+    await db.transaction('rw', [db.players, db.teams, db.matches, db.deliveries], async () => {
+      await Promise.all([
+        db.players.clear(),
+        db.teams.clear(),
+        db.matches.clear(),
+        db.deliveries.clear(),
+      ]);
+      if (seedMatches.length > 0) {
+        await db.matches.bulkPut(seedMatches);
+      }
+      if (seedDeliveries.length > 0) {
+        await db.deliveries.bulkPut(seedDeliveries);
+      }
+    });
+  }
+
+  function makeCpLiveMatchFor5C(id: string, overrides: Partial<Match> = {}): Match {
+    return {
+      id,
+      title: 'CP-5C Live Match',
+      venue: 'Oval',
+      date: '2026-12-24',
+      mode: 'team',
+      status: 'live',
+      config: makeConfig({ oversPerInnings: 2, ballsPerOver: 6, playersPerSide: 4 }),
+      commonPlayerMode: 'explicit',
+      commonPlayerIds: [],
+      membershipHistory: [],
+      sideA: makeSide('sA', 'Side A', 'SDA', ['p1', 'p2', 'p3']),
+      sideB: makeSide('sB', 'Side B', 'SDB', ['p4', 'p5']),
+      tossWinnerSideId: 'sA',
+      tossDecision: 'bat',
+      battingFirstSideId: 'sA',
+      currentInningsNumber: 1,
+      inningsMeta: {
+        1: {
+          inningsNumber: 1,
+          battingSideId: 'sA',
+          bowlingSideId: 'sB',
+          openerStrikerId: 'p1',
+          openerNonStrikerId: 'p2',
+          openingBowlerId: 'p4',
+          maxWicketsAtStart: 3,
+          startedAt: 100,
+        },
+      },
+      createdAt: 100,
+      updatedAt: 100,
+      ...overrides,
+    };
+  }
+
+  after(() => {
+    db.close();
+  });
+
+  it('defaults pre-match Common Player mode to none and never auto-classifies overlapping players', () => {
+    // Standard / default mode returns strictly { commonPlayerMode: 'none' } with no commonPlayerIds
+    const offFields = buildInitialCommonPlayerFields('none', ['p1', 'p2'], ['p1', 'p2'], ['p2', 'p4']);
+    assert.deepEqual(offFields, { commonPlayerMode: 'none' });
+    assert.equal('commonPlayerIds' in offFields, false);
+
+    // Explicit mode persists only explicitly selected squad players (deduped, order-preserving)
+    const onFields = buildInitialCommonPlayerFields(
+      'explicit',
+      ['p3', 'p3', 'outside_id', 'p1'],
+      ['p1', 'p2'],
+      ['p2', 'p3', 'p4']
+    );
+    assert.deepEqual(onFields, {
+      commonPlayerMode: 'explicit',
+      commonPlayerIds: ['p3', 'p1'],
+    });
+
+    // MatchSetupView renders Common Player Mode toggle defaulting to Standard (Off)
+    const setupHtml = renderToStaticMarkup(
+      React.createElement(MatchSetupView, {
+        teams: [],
+        players: PLAYERS,
+        onCancel: NOOP,
+        onMatchCreated: NOOP,
+      })
+    );
+    assert.match(setupHtml, /Common Player Mode/);
+    assert.match(setupHtml, /Standard \(Off\)/);
+    assert.match(setupHtml, /Explicit CP/);
+    assert.doesNotMatch(setupHtml, /Select any initial Common Players/);
+  });
+
+  it('shows Squad / CP trigger only for writable explicit Common Player matches', () => {
+    const baseMatch = makeCpLiveMatchFor5C('m_cp5c_hdr');
+    const cpHtml = renderToStaticMarkup(
+      React.createElement(LiveScoringView, {
+        match: baseMatch,
+        deliveries: [],
+        players: PLAYERS,
+        onBack: NOOP,
+        onOpenScorecard: NOOP,
+      })
+    );
+    assert.match(cpHtml, /Squad \/ CP/);
+
+    const noneHtml = renderToStaticMarkup(
+      React.createElement(LiveScoringView, {
+        match: { ...baseMatch, commonPlayerMode: 'none' },
+        deliveries: [],
+        players: PLAYERS,
+        onBack: NOOP,
+        onOpenScorecard: NOOP,
+      })
+    );
+    assert.doesNotMatch(noneHtml, /Squad \/ CP/);
+
+    const abandonedHtml = renderToStaticMarkup(
+      React.createElement(LiveScoringView, {
+        match: { ...baseMatch, status: 'abandoned' },
+        deliveries: [],
+        players: PLAYERS,
+        onBack: NOOP,
+        onOpenScorecard: NOOP,
+      })
+    );
+    assert.doesNotMatch(abandonedHtml, /Squad \/ CP/);
+  });
+
+  it('builds atomic promote-common + add-side pair and renders MembershipSheet safely', () => {
+    assert.deepEqual(buildPromoteAndAddEvents('p3', 'sB', false), [
+      { playerId: 'p3', action: 'promote-common', reason: 'mid-match-common-player' },
+      { playerId: 'p3', sideId: 'sB', action: 'add-side', reason: 'mid-match-common-player' },
+    ]);
+    assert.deepEqual(buildPromoteAndAddEvents('p3', 'sB', true), [
+      { playerId: 'p3', sideId: 'sB', action: 'add-side', reason: 'mid-match-common-player' },
+    ]);
+
+    const match = makeCpLiveMatchFor5C('m_cp5c_sheet', {
+      commonPlayerIds: ['p3'],
+      membershipHistory: [
+        {
+          id: 'mh_1',
+          playerId: 'p3',
+          sideId: 'sB',
+          action: 'add-side',
+          effectiveAfterDeliveryCount: 1,
+          reason: 'mid-match-common-player',
+          recordedAt: 1001,
+        },
+      ],
+    });
+
+    const closed = renderToStaticMarkup(
+      React.createElement(MembershipSheet, {
+        open: false,
+        match,
+        deliveries: [],
+        players: PLAYERS,
+        activeBowlingSideId: 'sB',
+        activeBatterIds: ['p1', 'p2'],
+        awaitingNewBowler: false,
+        playerNameMap: PLAYER_NAME_MAP,
+        isSaving: false,
+        onClose: NOOP,
+        onRunWrite: async (fn) => ({ ok: true as const, value: await fn() }),
+        onApplied: NOOP,
+      })
+    );
+    assert.equal(closed, '');
+
+    const nonCpOpen = renderToStaticMarkup(
+      React.createElement(MembershipSheet, {
+        open: true,
+        match: { ...match, commonPlayerMode: 'none' },
+        deliveries: [],
+        players: PLAYERS,
+        activeBowlingSideId: 'sB',
+        activeBatterIds: ['p1', 'p2'],
+        awaitingNewBowler: false,
+        playerNameMap: PLAYER_NAME_MAP,
+        isSaving: false,
+        onClose: NOOP,
+        onRunWrite: async (fn) => ({ ok: true as const, value: await fn() }),
+        onApplied: NOOP,
+      })
+    );
+    assert.equal(nonCpOpen, '');
+
+    const openHtml = renderToStaticMarkup(
+      React.createElement(MembershipSheet, {
+        open: true,
+        match,
+        deliveries: [makeDelivery(match.id, 1, { battingSideId: 'sA', bowlingSideId: 'sB' })],
+        players: PLAYERS,
+        activeBowlingSideId: 'sB',
+        activeBatterIds: ['p1', 'p2'],
+        awaitingNewBowler: false,
+        playerNameMap: PLAYER_NAME_MAP,
+        isSaving: false,
+        onClose: NOOP,
+        onRunWrite: async (fn) => ({ ok: true as const, value: await fn() }),
+        onApplied: NOOP,
+      })
+    );
+    assert.match(openHtml, /Squad &amp; Common Players/);
+    assert.match(openHtml, /Kabir Nair \(CP\)/);
+    assert.match(openHtml, /Membership History \(1 event\)/);
+  });
+
+  it('commits atomic promote+add, enforces activeFielderId protection, and requires explicit forced replacement bowler in real Dexie v2', async () => {
+    const match = makeCpLiveMatchFor5C('m_cp5c_tx');
+    const ball1 = makeDelivery(match.id, 1, {
+      strikerId: 'p1',
+      nonStrikerId: 'p2',
+      bowlerId: 'p4',
+      batRuns: 0,
+      battingSideId: 'sA',
+      bowlingSideId: 'sB',
+    });
+    const wide2 = makeDelivery(match.id, 2, {
+      strikerId: 'p1',
+      nonStrikerId: 'p2',
+      bowlerId: 'p4',
+      extraType: 'wide',
+      extraRuns: 0,
+      batRuns: 0,
+      battingSideId: 'sA',
+      bowlingSideId: 'sB',
+    });
+    const nonDelivery = makeDelivery(match.id, 3, {
+      strikerId: 'p1',
+      nonStrikerId: 'p2',
+      bowlerId: 'p4',
+      batRuns: 0,
+      extraRuns: 0,
+      battingSideId: 'sA',
+      bowlingSideId: 'sB',
+      wicket: { dismissalType: 'retired-hurt', dismissedPlayerId: 'p1' },
+    });
+    await resetRealDb([match], [ball1, wide2, nonDelivery]);
+
+    // 1. Atomic promote-common + add-side counts wide2 (2) and excludes non-delivery retired-hurt
+    const promoteRes = await applyMembershipChangeAtomically({
+      matchId: match.id,
+      events: buildPromoteAndAddEvents('p3', 'sB', false),
+      playerNameMap: PLAYER_NAME_MAP,
+    });
+    assert.equal(promoteRes.status, 'saved');
+    if (promoteRes.status !== 'saved') return;
+    assert.equal(promoteRes.effectiveAfterDeliveryCount, 2);
+    assert.equal(promoteRes.appendedEvents.length, 2);
+    assert.deepEqual(
+      promoteRes.appendedEvents.map((e) => e.action),
+      ['promote-common', 'add-side']
+    );
+    // Baseline match.commonPlayerIds stays immutable
+    const afterPromote = (await db.matches.get(match.id))!;
+    assert.deepEqual(afterPromote.commonPlayerIds, []);
+    assert.equal(afterPromote.membershipHistory?.length, 2);
+
+    // 2. Independent activeFielderId protection blocks deactivating selected fielder without mutating history
+    const fielderBlocked = await applyMembershipChangeAtomically({
+      matchId: match.id,
+      events: [{ playerId: 'p5', sideId: 'sB', action: 'deactivate-side', reason: 'unavailable' }],
+      activeFielderId: 'p5',
+      playerNameMap: PLAYER_NAME_MAP,
+    });
+    assert.equal(fielderBlocked.status, 'validation-blocked');
+    if (fielderBlocked.status === 'validation-blocked') {
+      assert.ok(fielderBlocked.issues.some((i) => i.code === 'active-role-protected-fielder'));
+    }
+    assert.equal((await db.matches.get(match.id))!.membershipHistory?.length, 2);
+
+    // 3. Deactivating unfinished-over bowler p4 requires explicit replacement bowler
+    const bowlerBlocked = await applyMembershipChangeAtomically({
+      matchId: match.id,
+      events: [{ playerId: 'p4', sideId: 'sB', action: 'deactivate-side', reason: 'unavailable' }],
+      playerNameMap: PLAYER_NAME_MAP,
+    });
+    assert.equal(bowlerBlocked.status, 'validation-blocked');
+    if (bowlerBlocked.status === 'validation-blocked') {
+      assert.equal(bowlerBlocked.requiresExplicitBowlerReplacement, true);
+    }
+    assert.equal((await db.matches.get(match.id))!.membershipHistory?.length, 2);
+
+    // 4. Re-submitting with explicit forcedException (injury + p5) commits atomically without modifying deliveries
+    const replaced = await applyMembershipChangeAtomically({
+      matchId: match.id,
+      events: [
+        {
+          playerId: 'p4',
+          sideId: 'sB',
+          action: 'deactivate-side',
+          reason: 'forced-bowler-replacement',
+          bowlerReplacementReason: 'injury',
+        },
+      ],
+      forcedException: {
+        reason: 'injury',
+        replacementBowlerId: 'p5',
+        explicitlySelectedByScorer: true,
+      },
+      playerNameMap: PLAYER_NAME_MAP,
+    });
+    assert.equal(replaced.status, 'saved');
+    if (replaced.status !== 'saved') return;
+    assert.equal(replaced.replacementBowlerId, 'p5');
+    assert.equal(await db.deliveries.where('matchId').equals(match.id).count(), 3);
+    assert.equal((await db.deliveries.get(ball1.id))?.bowlerId, 'p4');
+    assert.equal((await db.matches.get(match.id))!.membershipHistory?.length, 3);
+  });
+});
+

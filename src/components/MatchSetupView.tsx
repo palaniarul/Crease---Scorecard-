@@ -1,6 +1,6 @@
 import React, { useMemo, useState } from 'react';
 import { ArrowLeft, Check, Plus } from 'lucide-react';
-import type { Match, MatchConfig, MatchMode, MatchSide, Player, Team, TossDecision } from '../types/cricket';
+import type { CommonPlayerMode, Match, MatchConfig, MatchMode, MatchSide, Player, Team, TossDecision } from '../types/cricket';
 import { db, getDatabaseErrorMessage, refreshMatchSummary } from '../db/database';
 import { computeMaxWicketsFromConfig } from '../engine/commonPlayer';
 import { generateId } from '../engine/scoring';
@@ -24,6 +24,30 @@ function makeShort(name: string): string {
   const parts = name.trim().split(/\s+/).filter(Boolean);
   if (parts.length <= 1) return parts[0] || '';
   return `${parts[0][0].toUpperCase()}. ${parts.slice(1).join(' ')}`;
+}
+
+export function buildInitialCommonPlayerFields(
+  mode: CommonPlayerMode,
+  selectedCommonPlayerIds: readonly string[],
+  sideAPlayerIds: readonly string[],
+  sideBPlayerIds: readonly string[]
+): Pick<Match, 'commonPlayerMode' | 'commonPlayerIds'> {
+  if (mode !== 'explicit') {
+    return { commonPlayerMode: 'none' };
+  }
+  const squadSet = new Set([...sideAPlayerIds, ...sideBPlayerIds]);
+  const seen = new Set<string>();
+  const normalized: string[] = [];
+  for (const id of selectedCommonPlayerIds) {
+    if (squadSet.has(id) && !seen.has(id)) {
+      seen.add(id);
+      normalized.push(id);
+    }
+  }
+  return {
+    commonPlayerMode: 'explicit',
+    commonPlayerIds: normalized,
+  };
 }
 
 export const MatchSetupView: React.FC<MatchSetupViewProps> = ({
@@ -54,6 +78,10 @@ export const MatchSetupView: React.FC<MatchSetupViewProps> = ({
   const [rulesConfig, setRulesConfig] = useState<MatchConfig>(() =>
     createDefaultMatchRulesConfig(teams.length >= 2 ? 'team' : 'casual')
   );
+
+  // Common Player opt-in (strictly defaults to 'none'; never auto-classifies overlapping players)
+  const [commonPlayerMode, setCommonPlayerMode] = useState<CommonPlayerMode>('none');
+  const [commonPlayerIds, setCommonPlayerIds] = useState<string[]>([]);
 
   // Toss
   const [tossWinner, setTossWinner] = useState<'A' | 'B'>('A');
@@ -153,13 +181,32 @@ export const MatchSetupView: React.FC<MatchSetupViewProps> = ({
   };
 
   const toggleCasualPlayer = (side: 'A' | 'B', id: string) => {
+    const allowShared = commonPlayerMode === 'explicit';
     if (side === 'A') {
       setCasualAPlayerIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
-      setCasualBPlayerIds((prev) => prev.filter((x) => x !== id));
+      if (!allowShared) {
+        setCasualBPlayerIds((prev) => prev.filter((x) => x !== id));
+      }
     } else {
       setCasualBPlayerIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
-      setCasualAPlayerIds((prev) => prev.filter((x) => x !== id));
+      if (!allowShared) {
+        setCasualAPlayerIds((prev) => prev.filter((x) => x !== id));
+      }
     }
+  };
+
+  const handleCommonPlayerModeChange = (nextMode: CommonPlayerMode) => {
+    setCommonPlayerMode(nextMode);
+    if (nextMode === 'none') {
+      setCommonPlayerIds([]);
+      // Restore single-side casual exclusivity when turning explicit CP mode off.
+      const sideASet = new Set(casualAPlayerIds);
+      setCasualBPlayerIds((prev) => prev.filter((id) => !sideASet.has(id)));
+    }
+  };
+
+  const toggleInitialCommonPlayer = (id: string) => {
+    setCommonPlayerIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
   };
 
   const maxPlayersOnPitch = Math.max(
@@ -281,6 +328,13 @@ export const MatchSetupView: React.FC<MatchSetupViewProps> = ({
       setError('Select the opening bowler.');
       return;
     }
+    if (
+      commonPlayerMode === 'explicit' &&
+      (bowlerId === strikerId || (Boolean(nonStrikerId) && bowlerId === nonStrikerId))
+    ) {
+      setError('Opening bowler cannot also open batting on the first ball.');
+      return;
+    }
 
     setSubmitting(true);
     try {
@@ -300,6 +354,13 @@ export const MatchSetupView: React.FC<MatchSetupViewProps> = ({
       const uniqueBattingCount = new Set(battingFirstSide.playerIds).size;
       const maxWicketsAtStart = computeMaxWicketsFromConfig(config, uniqueBattingCount);
 
+      const cpFields = buildInitialCommonPlayerFields(
+        commonPlayerMode,
+        commonPlayerIds,
+        sideA.playerIds,
+        sideB.playerIds
+      );
+
       const match: Match = {
         id: matchId,
         title: title.trim() || `${sideA.shortCode} vs ${sideB.shortCode}`,
@@ -308,6 +369,7 @@ export const MatchSetupView: React.FC<MatchSetupViewProps> = ({
         mode,
         status: 'live',
         config,
+        ...cpFields,
         sideA,
         sideB,
         tossWinnerSideId,
@@ -562,10 +624,13 @@ export const MatchSetupView: React.FC<MatchSetupViewProps> = ({
                           type="button"
                           onClick={() => toggleCasualPlayer('A', p.id)}
                           className={`w-full min-h-[40px] px-3 flex items-center justify-between text-sm text-left ${
-                            inOther ? 'opacity-40' : ''
+                            inOther && commonPlayerMode !== 'explicit' ? 'opacity-40' : ''
                           }`}
                         >
-                          <span className="truncate">{p.name}</span>
+                          <span className="truncate">
+                            {p.name}
+                            {inOther && commonPlayerMode === 'explicit' ? ' · on B' : ''}
+                          </span>
                           {active && <Check className="w-4 h-4 text-[#0E6B47] dark:text-[#22A06B] shrink-0" />}
                         </button>
                       );
@@ -623,10 +688,13 @@ export const MatchSetupView: React.FC<MatchSetupViewProps> = ({
                           type="button"
                           onClick={() => toggleCasualPlayer('B', p.id)}
                           className={`w-full min-h-[40px] px-3 flex items-center justify-between text-sm text-left ${
-                            inOther ? 'opacity-40' : ''
+                            inOther && commonPlayerMode !== 'explicit' ? 'opacity-40' : ''
                           }`}
                         >
-                          <span className="truncate">{p.name}</span>
+                          <span className="truncate">
+                            {p.name}
+                            {inOther && commonPlayerMode === 'explicit' ? ' · on A' : ''}
+                          </span>
                           {active && <Check className="w-4 h-4 text-[#1D4ED8] shrink-0" />}
                         </button>
                       );
@@ -641,6 +709,96 @@ export const MatchSetupView: React.FC<MatchSetupViewProps> = ({
               </div>
             </section>
           )}
+
+          {/* Optional Explicit Common Player Opt-In (defaults strictly to 'none') */}
+          <section className="rounded-2xl bg-white dark:bg-[#131B17] border border-[#DFE4E1] dark:border-[#23302A] p-5 space-y-4">
+            <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
+              <div>
+                <h2 className="font-display text-xl font-bold text-[#111815] dark:text-[#F1F5F3]">
+                  Common Player Mode
+                </h2>
+                <p className="text-xs text-[#526059] dark:text-[#8FA098] mt-0.5">
+                  Off by default. Enable explicitly to allow designated players on both sides with full tracking.
+                </p>
+              </div>
+              <div className="grid grid-cols-2 gap-1 p-1 rounded-xl bg-[#E7ECE9] dark:bg-[#18221D] shrink-0">
+                <button
+                  type="button"
+                  onClick={() => handleCommonPlayerModeChange('none')}
+                  className={`min-h-[38px] px-3 rounded-lg text-xs font-semibold transition-colors ${
+                    commonPlayerMode === 'none'
+                      ? 'bg-white dark:bg-[#0B110E] text-[#111815] dark:text-[#F1F5F3] shadow-xs'
+                      : 'text-[#526059] dark:text-[#8FA098]'
+                  }`}
+                >
+                  Standard (Off)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleCommonPlayerModeChange('explicit')}
+                  className={`min-h-[38px] px-3 rounded-lg text-xs font-semibold transition-colors ${
+                    commonPlayerMode === 'explicit'
+                      ? 'bg-[#0E6B47] dark:bg-[#22A06B] text-white shadow-xs'
+                      : 'text-[#526059] dark:text-[#8FA098]'
+                  }`}
+                >
+                  Explicit CP
+                </button>
+              </div>
+            </div>
+
+            {commonPlayerMode === 'explicit' && (() => {
+              const sideASet = new Set(resolvedSides.sideA?.playerIds || []);
+              const sideBSet = new Set(resolvedSides.sideB?.playerIds || []);
+              const candidateIds = Array.from(new Set([...sideASet, ...sideBSet]));
+              return (
+                <div className="space-y-2.5 pt-1">
+                  <p className="text-[11px] text-[#526059] dark:text-[#8FA098]">
+                    Select any initial Common Players below (players are never auto-classified).
+                    {mode === 'casual' ? ' In casual mode, you can also select shared players on both sides above.' : ''}
+                  </p>
+                  {candidateIds.length === 0 ? (
+                    <div className="rounded-xl border border-dashed border-[#DFE4E1] dark:border-[#23302A] p-3 text-xs text-[#526059] dark:text-[#8FA098]">
+                      Add players to Side A or Side B first to designate initial Common Players.
+                    </div>
+                  ) : (
+                    <div className="max-h-44 overflow-y-auto rounded-xl border border-[#DFE4E1] dark:border-[#23302A] divide-y divide-[#DFE4E1] dark:divide-[#23302A]">
+                      {candidateIds.map((id) => {
+                        const selected = commonPlayerIds.includes(id);
+                        const onA = sideASet.has(id);
+                        const onB = sideBSet.has(id);
+                        return (
+                          <button
+                            key={id}
+                            type="button"
+                            onClick={() => toggleInitialCommonPlayer(id)}
+                            className="w-full min-h-[40px] px-3 flex items-center justify-between gap-2 text-sm text-left"
+                          >
+                            <span className="truncate">
+                              {playerMap.get(id)?.name || id}
+                              {selected ? ' (CP)' : ''}
+                            </span>
+                            <span className="flex items-center gap-2 shrink-0">
+                              <span className="text-[10px] font-medium text-[#526059] dark:text-[#8FA098]">
+                                {onA && onB
+                                  ? 'Both sides'
+                                  : onA
+                                    ? resolvedSides.sideA?.shortCode || 'A'
+                                    : resolvedSides.sideB?.shortCode || 'B'}
+                              </span>
+                              {selected && (
+                                <Check className="w-4 h-4 text-[#0E6B47] dark:text-[#22A06B]" />
+                              )}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              );
+            })()}
+          </section>
 
           {/* Format Quick Settings (Full rules configured in Step 2) */}
           <section className="rounded-2xl bg-white dark:bg-[#131B17] border border-[#DFE4E1] dark:border-[#23302A] p-5 space-y-4">

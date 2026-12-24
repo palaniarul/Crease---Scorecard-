@@ -7,6 +7,7 @@ import {
   RotateCcw,
   SlidersHorizontal,
   UserPlus,
+  Users,
   X,
 } from 'lucide-react';
 import type {
@@ -72,6 +73,7 @@ import {
 import { ConfirmModal } from './ConfirmModal';
 import { EditDeliveryModal } from './EditDeliveryModal';
 import { MatchRulesEditor } from './MatchRulesEditor';
+import { MembershipSheet } from './MembershipSheet';
 import { RecentBallsDrawer } from './RecentBallsDrawer';
 
 type ForcedBowlerReplacementReason = Extract<
@@ -229,6 +231,7 @@ export const LiveScoringView: React.FC<LiveScoringViewProps> = ({
   const [deleteBallConfirm, setDeleteBallConfirm] = useState(false);
   const [deleteConfirmConfirmedIssues, setDeleteConfirmConfirmedIssues] = useState(false);
   const [recentDrawerOpen, setRecentDrawerOpen] = useState(false);
+  const [membershipSheetOpen, setMembershipSheetOpen] = useState(false);
 
   // Wicket form state
   const [dismissalType, setDismissalType] = useState<DismissalType>('caught');
@@ -1431,6 +1434,17 @@ export const LiveScoringView: React.FC<LiveScoringViewProps> = ({
         </div>
 
         <div className="flex items-center gap-2">
+          {cpEnabled && !isAbandoned && (
+            <button
+              type="button"
+              disabled={isSaving}
+              onClick={() => setMembershipSheetOpen(true)}
+              className="inline-flex items-center gap-1.5 min-h-[40px] px-3 rounded-xl border border-[#0E6B47]/35 dark:border-[#22A06B]/40 bg-white dark:bg-[#131B17] text-xs font-semibold text-[#0E6B47] dark:text-[#6EE7B7] disabled:opacity-60"
+            >
+              <Users className="w-4 h-4" />
+              <span>Squad / CP</span>
+            </button>
+          )}
           <button
             type="button"
             disabled={isSaving}
@@ -2916,6 +2930,31 @@ export const LiveScoringView: React.FC<LiveScoringViewProps> = ({
             </div>
           </div>
         </div>
+      )}
+
+      {cpEnabled && (
+        <MembershipSheet
+          open={membershipSheetOpen}
+          match={match}
+          deliveries={orderedMatchDeliveries}
+          players={players}
+          activeBowlingSideId={activeSides.bowlingSide.id}
+          activeBatterIds={[effStrikerId, effNonStrikerId].filter((id): id is string => Boolean(id))}
+          lastOverBowlerId={activeInnings.lastOverBowlerId}
+          awaitingNewBowler={activeInnings.awaitingNewBowler}
+          activeFielderId={wicketSheetOpen && fielderId ? fielderId : null}
+          playerNameMap={playerNameMap}
+          isSaving={isSaving}
+          onClose={() => setMembershipSheetOpen(false)}
+          onRunWrite={runExclusiveWrite}
+          onApplied={(msg, replacementBowlerId, forcedReason) => {
+            if (replacementBowlerId) {
+              setPendingBowlerId(replacementBowlerId);
+              setPendingBowlerReplacementReason(forcedReason || '');
+            }
+            flashNotice(msg, 'info');
+          }}
+        />
       )}
     </div>
   );
