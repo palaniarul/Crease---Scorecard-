@@ -2236,7 +2236,9 @@ export type ReconstructionIssueCode =
   | 'delivery-after-innings-complete'
   | 'innings-1-incomplete-with-innings-2'
   | 'missing-batter-or-bowler'
-  | 'disallowed-rule-violation';
+  | 'disallowed-rule-violation'
+  | Exclude<CommonPlayerScoringIssueCode, 'bowler-quota-exceeded-warning'>
+  | 'invalid-baseline-snapshot';
 
 export interface ReconstructionIssue {
   code: ReconstructionIssueCode;
@@ -2289,6 +2291,504 @@ function stripDerivedFreeHit(event: DeliveryEvent): DeliveryEvent {
   return clean;
 }
 
+function isRecordObject(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function isValidMatchForReplay(match: Match | undefined): match is Match {
+  if (!match) return true;
+  if (!isRecordObject(match)) return false;
+  if (!isRecordObject(match.sideA) || !Array.isArray(match.sideA.playerIds)) return false;
+  if (!isRecordObject(match.sideB) || !Array.isArray(match.sideB.playerIds)) return false;
+  if (!isRecordObject(match.config)) return false;
+  return true;
+}
+
+function sanitizeDeliveryArrayForReplay(
+  rawEvents: unknown,
+  label: string,
+  inningsNumber: 1 | 2,
+  issues: ReconstructionIssue[],
+  seenKeys: Set<string>
+): DeliveryEvent[] {
+  if (!Array.isArray(rawEvents)) {
+    pushUniqueReconIssue(issues, seenKeys, {
+      code: 'invalid-baseline-snapshot',
+      deliveryId: '',
+      sequence: 0,
+      severity: 'error',
+      message: `${label} delivery stream is malformed (expected an array, received ${
+        rawEvents === null ? 'null' : typeof rawEvents
+      }).`,
+    });
+    return [];
+  }
+  const safe: DeliveryEvent[] = [];
+  for (let i = 0; i < rawEvents.length; i += 1) {
+    const entry: unknown = rawEvents[i];
+    if (!isRecordObject(entry)) {
+      pushUniqueReconIssue(issues, seenKeys, {
+        code: 'invalid-baseline-snapshot',
+        deliveryId: '',
+        sequence: 0,
+        severity: 'error',
+        message: `${label} delivery entry at index ${i} is malformed (expected an object).`,
+      });
+      continue;
+    }
+    const ev = entry as unknown as DeliveryEvent;
+    if (ev.inningsNumber === inningsNumber) {
+      safe.push(ev);
+    }
+  }
+  return safe.sort((a, b) => a.sequence - b.sequence || a.timestamp - b.timestamp);
+}
+
+function buildReconIssueDedupKey(
+  issue: Pick<ReconstructionIssue, 'code' | 'deliveryId' | 'sequence' | 'message'>,
+  playerId?: string,
+  sideId?: string
+): string {
+  if (issue.code === 'membership-history-error' || issue.code === 'invalid-baseline-snapshot') {
+    return `${issue.code}|${issue.deliveryId}|${issue.message}`;
+  }
+  if (playerId !== undefined || sideId !== undefined) {
+    return `${issue.code}|${issue.deliveryId}|${issue.sequence}|${playerId ?? ''}|${sideId ?? ''}`;
+  }
+  return `${issue.code}|${issue.deliveryId}|${issue.sequence}`;
+}
+
+function pushUniqueReconIssue(
+  issues: ReconstructionIssue[],
+  seenKeys: Set<string>,
+  issue: ReconstructionIssue,
+  playerId?: string,
+  sideId?: string
+): void {
+  const key = buildReconIssueDedupKey(issue, playerId, sideId);
+  if (seenKeys.has(key)) return;
+  seenKeys.add(key);
+  if (playerId !== undefined || sideId !== undefined) {
+    // Also record delivery+code key when no player/side specificity collides so later
+    // mirrors from computeInnings without matching player/side metadata never duplicate.
+    seenKeys.add(`${issue.code}|${issue.deliveryId}|${issue.sequence}`);
+  }
+  issues.push(issue);
+}
+
+function mapCommonPlayerIssueToReconIssue(
+  issue: CommonPlayerScoringIssue
+): ReconstructionIssue | null {
+  if (issue.code === 'bowler-quota-exceeded-warning') {
+    return null;
+  }
+  return {
+    code: issue.code,
+    deliveryId: issue.deliveryId ?? '',
+    sequence: issue.sequence ?? 0,
+    severity: issue.severity,
+    message: issue.message,
+  };
+}
+
+const BOWLER_CP_ERROR_CODES = new Set<ReconstructionIssueCode>([
+  'bowler-not-eligible-on-side',
+  'simultaneous-bat-and-bowl',
+  'bowler-committed-to-unfinished-over',
+  'sole-remaining-batter-requires-bowler-replacement',
+  'bowler-bowled-previous-over',
+  'bowler-team-quota-exceeded',
+  'replacement-requires-explicit-selection',
+  'missing-replacement-reason',
+  'invalid-bowler-replacement-reason',
+]);
+
+const BATTER_CP_ERROR_CODES = new Set<ReconstructionIssueCode>([
+  'batter-not-eligible-on-side',
+  'pending-batter-not-eligible-on-side',
+  'duplicate-crease-batter',
+  'simultaneous-bat-and-bowl',
+  'simultaneous-bat-and-field',
+]);
+
+interface ReplayCpDeliveryValidationResult {
+  sideRes: DeliverySideResolution | null;
+  hasBlockingError: boolean;
+  hasBlockingBowlerError: boolean;
+  hasBlockingBatterError: boolean;
+  forcedReplacementCommitted: boolean;
+}
+
+function validateCommonPlayerDeliveryForReplay(params: {
+  match?: Match;
+  matchValid: boolean;
+  cpEnabled: boolean;
+  membershipCanReplaySafely: boolean;
+  meta: InningsStateMeta;
+  config: MatchConfig;
+  effectiveConfig: EffectiveMatchConfig;
+  event: DeliveryEvent;
+  isRetirementOnly: boolean;
+  deliveryCountBefore: number;
+  enteringStrikerId: string | null;
+  enteringNonStrikerId: string | null;
+  enteringBowlerId: string | null;
+  facingStriker: string | null;
+  facingNonStriker: string | null;
+  candidateBowlerId: string;
+  wasAwaitingNewBowler: boolean;
+  lastOverBowlerId: string | null;
+  legalBalls: number;
+  bpo: number;
+  currentOverInProgress: boolean;
+  outPlayers: ReadonlySet<string>;
+  retiredHurtPlayers: ReadonlySet<string>;
+  validatedPriorForQuota: readonly DeliveryEvent[];
+  issues: ReconstructionIssue[];
+  seenIssueKeys: Set<string>;
+  seenMembershipIssueKeys: Set<string>;
+}): ReplayCpDeliveryValidationResult {
+  const {
+    match,
+    matchValid,
+    cpEnabled,
+    membershipCanReplaySafely,
+    meta,
+    config,
+    effectiveConfig,
+    event,
+    isRetirementOnly,
+    deliveryCountBefore,
+    enteringBowlerId,
+    facingStriker,
+    facingNonStriker,
+    candidateBowlerId,
+    wasAwaitingNewBowler,
+    lastOverBowlerId,
+    legalBalls,
+    bpo,
+    currentOverInProgress,
+    outPlayers,
+    retiredHurtPlayers,
+    validatedPriorForQuota,
+    issues,
+    seenIssueKeys,
+    seenMembershipIssueKeys,
+  } = params;
+
+  let hasBlockingError = false;
+  let hasBlockingBowlerError = false;
+  let hasBlockingBatterError = false;
+  let forcedReplacementCommitted = false;
+
+  const sideRes: DeliverySideResolution | null =
+    match && matchValid ? resolveDeliverySidesSafely(match, event) : null;
+
+  if (match && matchValid && sideRes && !sideRes.valid) {
+    hasBlockingError = true;
+    pushUniqueReconIssue(issues, seenIssueKeys, {
+      code: sideRes.errorCode,
+      deliveryId: event.id,
+      sequence: event.sequence,
+      severity: 'error',
+      message: sideRes.message,
+    });
+  } else if (!match) {
+    const structural = validateStructuralExplicitSides(event);
+    if (!structural.valid) {
+      hasBlockingError = true;
+      pushUniqueReconIssue(issues, seenIssueKeys, {
+        code: structural.errorCode,
+        deliveryId: event.id,
+        sequence: event.sequence,
+        severity: 'error',
+        message: structural.message,
+      });
+    }
+  }
+
+  if (
+    event.bowlerReplacementReason !== undefined &&
+    (typeof event.bowlerReplacementReason !== 'string' ||
+      !VALID_BOWLER_REPLACEMENT_REASONS.has(event.bowlerReplacementReason))
+  ) {
+    hasBlockingError = true;
+    hasBlockingBowlerError = true;
+    pushUniqueReconIssue(
+      issues,
+      seenIssueKeys,
+      {
+        code: 'invalid-bowler-replacement-reason',
+        deliveryId: event.id,
+        sequence: event.sequence,
+        severity: 'error',
+        message: `Delivery "${event.id}" has an invalid bowlerReplacementReason "${String(
+          event.bowlerReplacementReason
+        )}".`,
+      },
+      candidateBowlerId || event.bowlerId || undefined
+    );
+  }
+
+  if (match && matchValid && cpEnabled && membershipCanReplaySafely) {
+    const snapshot = getMembershipStateAtDeliveryCount(match, deliveryCountBefore);
+    for (const mIssue of snapshot.issues) {
+      const mKey = `${mIssue.eventId}:${mIssue.code}`;
+      if (seenMembershipIssueKeys.has(mKey)) continue;
+      seenMembershipIssueKeys.add(mKey);
+      if (mIssue.severity === 'error') {
+        hasBlockingError = true;
+      }
+      pushUniqueReconIssue(
+        issues,
+        seenIssueKeys,
+        {
+          code: 'membership-history-error',
+          deliveryId: event.id,
+          sequence: event.sequence,
+          severity: mIssue.severity,
+          message: mIssue.message,
+        },
+        mIssue.playerId,
+        mIssue.sideId
+      );
+    }
+
+    if (sideRes && sideRes.valid) {
+      const effCandidateStriker = facingStriker || '';
+      const effCandidateNonStriker = facingNonStriker || '';
+      const effCandidateBowler = !isRetirementOnly ? candidateBowlerId : '';
+
+      const isMidOverReplacement = Boolean(
+        !isRetirementOnly &&
+          !wasAwaitingNewBowler &&
+          enteringBowlerId &&
+          event.bowlerId &&
+          event.bowlerId !== enteringBowlerId
+      );
+      const hasValidForcedReason = Boolean(
+        event.bowlerReplacementReason &&
+          FORCED_BOWLER_REPLACEMENT_REASONS.has(event.bowlerReplacementReason)
+      );
+      const enteringBowlerEnteredBatting = Boolean(
+        enteringBowlerId &&
+          (effCandidateStriker === enteringBowlerId ||
+            effCandidateNonStriker === enteringBowlerId)
+      );
+
+      if (
+        isMidOverReplacement &&
+        enteringBowlerEnteredBatting &&
+        event.manualBowler === true &&
+        !hasValidForcedReason
+      ) {
+        hasBlockingError = true;
+        hasBlockingBowlerError = true;
+        pushUniqueReconIssue(
+          issues,
+          seenIssueKeys,
+          {
+            code: 'missing-replacement-reason',
+            deliveryId: event.id,
+            sequence: event.sequence,
+            severity: 'error',
+            message:
+              'Forced mid-over bowler replacement requires a valid bowlerReplacementReason (sole-remaining-batter, injury, or unable-to-continue).',
+          },
+          effCandidateBowler || undefined,
+          sideRes.bowlingSideId
+        );
+      }
+
+      const isPendingManualBatter = Boolean(
+        event.manualIncomingBatterId &&
+          event.manualIncomingBatterId !== effCandidateStriker &&
+          event.manualIncomingBatterId !== effCandidateNonStriker
+      );
+      const pendingIncomingBatterId =
+        event.wicket?.nextBatterId ||
+        (isPendingManualBatter ? event.manualIncomingBatterId : undefined);
+
+      const battingEligibleIds =
+        sideRes.battingSideId === match.sideA.id
+          ? snapshot.sideA.eligibleIds
+          : snapshot.sideB.eligibleIds;
+      const excludedForRemaining = new Set<string>([...outPlayers]);
+      if (!effectiveConfig.allowRetiredHurtReturn) {
+        for (const rh of retiredHurtPlayers) excludedForRemaining.add(rh);
+      }
+      if (effCandidateStriker) excludedForRemaining.add(effCandidateStriker);
+      if (effCandidateNonStriker) excludedForRemaining.add(effCandidateNonStriker);
+      if (event.wicket?.dismissedPlayerId) {
+        excludedForRemaining.add(event.wicket.dismissedPlayerId);
+      }
+      const remainingEligibleBatters = battingEligibleIds.filter(
+        (id) => !excludedForRemaining.has(id)
+      );
+
+      forcedReplacementCommitted = Boolean(
+        isMidOverReplacement &&
+          event.manualBowler === true &&
+          effCandidateBowler !== enteringBowlerId &&
+          hasValidForcedReason
+      );
+      const isOverEndingOnThisBall =
+        !isRetirementOnly && isLegalDelivery(event, config) && (legalBalls + 1) % bpo === 0;
+      const currentUnfinishedOverBowlerId =
+        forcedReplacementCommitted || isOverEndingOnThisBall
+          ? null
+          : !isRetirementOnly && pendingIncomingBatterId && effCandidateBowler
+            ? effCandidateBowler
+            : !wasAwaitingNewBowler && currentOverInProgress && enteringBowlerId
+              ? enteringBowlerId
+              : null;
+
+      if (!isRetirementOnly) {
+        const bowlerLegalBallsForSide = effCandidateBowler
+          ? getBowlerLegalBallsForSide(
+              match,
+              validatedPriorForQuota,
+              effCandidateBowler,
+              sideRes.bowlingSideId,
+              isLegalDelivery
+            )
+          : 0;
+        const isNewOver = wasAwaitingNewBowler && legalBalls > 0;
+        const eligResult = validateCommonPlayerDeliveryEligibility({
+          match,
+          inningsNumber: meta.inningsNumber,
+          deliveryCountBefore,
+          battingSideId: event.battingSideId,
+          bowlingSideId: event.bowlingSideId,
+          strikerId: effCandidateStriker,
+          nonStrikerId: effCandidateNonStriker || undefined,
+          pendingIncomingBatterId: pendingIncomingBatterId || undefined,
+          bowlerId: effCandidateBowler,
+          fielderId: event.wicket?.fielderId || undefined,
+          isNewOver,
+          isMidOverReplacement,
+          explicitlySelectedByScorer: event.manualBowler === true,
+          lastOverBowlerIdForSide: isNewOver || isMidOverReplacement ? lastOverBowlerId : null,
+          bowlerLegalBallsForSide,
+          currentUnfinishedOverBowlerId,
+          remainingEligibleBatters,
+        });
+        for (const eligIssue of eligResult.issues) {
+          hasBlockingError = true;
+          if (BOWLER_CP_ERROR_CODES.has(eligIssue.code)) {
+            hasBlockingBowlerError = true;
+          }
+          if (BATTER_CP_ERROR_CODES.has(eligIssue.code)) {
+            hasBlockingBatterError = true;
+          }
+          pushUniqueReconIssue(
+            issues,
+            seenIssueKeys,
+            {
+              code: eligIssue.code,
+              deliveryId: event.id,
+              sequence: event.sequence,
+              severity: 'error',
+              message: eligIssue.message,
+            },
+            eligIssue.playerId,
+            eligIssue.sideId
+          );
+        }
+      } else {
+        const battingEligibleSet = new Set(battingEligibleIds);
+        if (effCandidateStriker && !battingEligibleSet.has(effCandidateStriker)) {
+          hasBlockingError = true;
+          hasBlockingBatterError = true;
+          pushUniqueReconIssue(
+            issues,
+            seenIssueKeys,
+            {
+              code: 'batter-not-eligible-on-side',
+              deliveryId: event.id,
+              sequence: event.sequence,
+              severity: 'error',
+              message: `Striker "${effCandidateStriker}" is not eligible for batting side "${sideRes.battingSideId}".`,
+            },
+            effCandidateStriker,
+            sideRes.battingSideId
+          );
+        }
+        if (effCandidateNonStriker && !battingEligibleSet.has(effCandidateNonStriker)) {
+          hasBlockingError = true;
+          hasBlockingBatterError = true;
+          pushUniqueReconIssue(
+            issues,
+            seenIssueKeys,
+            {
+              code: 'batter-not-eligible-on-side',
+              deliveryId: event.id,
+              sequence: event.sequence,
+              severity: 'error',
+              message: `Non-striker "${effCandidateNonStriker}" is not eligible for batting side "${sideRes.battingSideId}".`,
+            },
+            effCandidateNonStriker,
+            sideRes.battingSideId
+          );
+        }
+        if (pendingIncomingBatterId && !battingEligibleSet.has(pendingIncomingBatterId)) {
+          hasBlockingError = true;
+          hasBlockingBatterError = true;
+          pushUniqueReconIssue(
+            issues,
+            seenIssueKeys,
+            {
+              code: 'pending-batter-not-eligible-on-side',
+              deliveryId: event.id,
+              sequence: event.sequence,
+              severity: 'error',
+              message: `Pending incoming batter "${pendingIncomingBatterId}" is not eligible for batting side "${sideRes.battingSideId}".`,
+            },
+            pendingIncomingBatterId,
+            sideRes.battingSideId
+          );
+        }
+        if (
+          pendingIncomingBatterId &&
+          currentUnfinishedOverBowlerId &&
+          pendingIncomingBatterId === currentUnfinishedOverBowlerId
+        ) {
+          hasBlockingError = true;
+          hasBlockingBowlerError = true;
+          const isSoleRemaining =
+            remainingEligibleBatters.length === 1 &&
+            remainingEligibleBatters[0] === pendingIncomingBatterId;
+          pushUniqueReconIssue(
+            issues,
+            seenIssueKeys,
+            {
+              code: isSoleRemaining
+                ? 'sole-remaining-batter-requires-bowler-replacement'
+                : 'bowler-committed-to-unfinished-over',
+              deliveryId: event.id,
+              sequence: event.sequence,
+              severity: 'error',
+              message: isSoleRemaining
+                ? `Player "${pendingIncomingBatterId}" is the sole remaining eligible batter and is committed to an unfinished over; an explicit replacement bowler must be selected first.`
+                : `Player "${pendingIncomingBatterId}" is committed to an unfinished over and cannot enter batting until an explicit replacement bowler is selected.`,
+            },
+            pendingIncomingBatterId,
+            sideRes.bowlingSideId
+          );
+        }
+      }
+    }
+  }
+
+  return {
+    sideRes,
+    hasBlockingError,
+    hasBlockingBowlerError,
+    hasBlockingBatterError,
+    forcedReplacementCommitted,
+  };
+}
+
 function captureBaselineSnapshots(
   meta: InningsStateMeta,
   sortedOldEvents: DeliveryEvent[],
@@ -2300,8 +2800,9 @@ function captureBaselineSnapshots(
 ): Map<string, BaselineSnapshot> {
   const snapshots = new Map<string, BaselineSnapshot>();
   const bpo = Math.max(1, config.ballsPerOver);
-  const uniqueBaselineBattingCount = Array.from(new Set(battingSide.playerIds)).length;
-  const maxWickets = match
+  const safeBattingPlayerIds = Array.isArray(battingSide?.playerIds) ? battingSide.playerIds : [];
+  const uniqueBaselineBattingCount = Array.from(new Set(safeBattingPlayerIds)).length;
+  const maxWickets = match && isValidMatchForReplay(match)
     ? resolveFrozenMaxWickets(match, meta.inningsNumber, uniqueBaselineBattingCount)
     : getMaxWickets(config, uniqueBaselineBattingCount);
 
@@ -2501,11 +3002,69 @@ export function reconstructInningsDeliveries(
   config: MatchConfig,
   options: ReconstructInningsOptions = {}
 ): ReconstructionResult {
+  const issues: ReconstructionIssue[] = [];
+  const seenIssueKeys = new Set<string>();
+  const seenMembershipIssueKeys = new Set<string>();
+  const reconstructedEvents: DeliveryEvent[] = [];
+  const changedDeliveryIds: string[] = [];
+
+  const effectiveConfig = getEffectiveMatchConfig(config);
+  const matchValid = isValidMatchForReplay(options.match);
+  if (options.match && !matchValid) {
+    pushUniqueReconIssue(issues, seenIssueKeys, {
+      code: 'invalid-baseline-snapshot',
+      deliveryId: '',
+      sequence: 0,
+      severity: 'error',
+      message: 'Match baseline context is malformed (expected valid sideA, sideB, and config).',
+    });
+  }
+  const safeMatch = options.match && matchValid ? options.match : undefined;
+  const cpEnabled = Boolean(safeMatch && isCommonPlayerEnabled(safeMatch));
+
+  const membershipShape =
+    safeMatch &&
+    (cpEnabled ||
+      (safeMatch.membershipHistory !== undefined && !Array.isArray(safeMatch.membershipHistory)))
+      ? validateMembershipHistoryShape(safeMatch.membershipHistory)
+      : { canReplaySafely: true, issues: [] as CommonPlayerScoringIssue[] };
+  for (const shapeIssue of membershipShape.issues) {
+    const mapped = mapCommonPlayerIssueToReconIssue(shapeIssue);
+    if (!mapped) continue;
+    pushUniqueReconIssue(issues, seenIssueKeys, mapped, shapeIssue.playerId, shapeIssue.sideId);
+  }
+
+  const safeBattingSide: MatchSide =
+    isRecordObject(battingSide) && Array.isArray(battingSide.playerIds)
+      ? battingSide
+      : (() => {
+          pushUniqueReconIssue(issues, seenIssueKeys, {
+            code: 'invalid-baseline-snapshot',
+            deliveryId: '',
+            sequence: 0,
+            severity: 'error',
+            message: 'Batting side baseline snapshot is malformed (expected playerIds array).',
+          });
+          return {
+            id: isRecordObject(battingSide) && typeof battingSide.id === 'string' ? battingSide.id : '',
+            name: isRecordObject(battingSide) && typeof battingSide.name === 'string' ? battingSide.name : '',
+            shortCode:
+              isRecordObject(battingSide) && typeof battingSide.shortCode === 'string'
+                ? battingSide.shortCode
+                : '',
+            accentColor:
+              isRecordObject(battingSide) && typeof battingSide.accentColor === 'string'
+                ? battingSide.accentColor
+                : '',
+            playerIds: [],
+          };
+        })();
+
   const bpo = Math.max(1, config.ballsPerOver);
   const maxLegalBalls = Math.max(1, config.oversPerInnings * bpo);
-  const uniqueReconBattingCount = Array.from(new Set(battingSide.playerIds)).length;
-  const maxWickets = options.match
-    ? resolveFrozenMaxWickets(options.match, meta.inningsNumber, uniqueReconBattingCount)
+  const uniqueReconBattingCount = Array.from(new Set(safeBattingSide.playerIds)).length;
+  const maxWickets = safeMatch
+    ? resolveFrozenMaxWickets(safeMatch, meta.inningsNumber, uniqueReconBattingCount)
     : getMaxWickets(config, uniqueReconBattingCount);
   const safeExternalPenalties = Math.max(
     0,
@@ -2516,30 +3075,92 @@ export function reconstructInningsDeliveries(
   const playerNameMap = options.playerNameMap ?? {};
   const editedIds = options.explicitlyEditedIds ?? new Set<string>();
 
+  const oldSorted = sanitizeDeliveryArrayForReplay(
+    oldRawEvents,
+    'Baseline',
+    meta.inningsNumber,
+    issues,
+    seenIssueKeys
+  );
+  const candidateSorted = sanitizeDeliveryArrayForReplay(
+    candidateRawEvents,
+    'Candidate',
+    meta.inningsNumber,
+    issues,
+    seenIssueKeys
+  );
+
   // Derive prior-innings context BEFORE filtering old/candidate streams to `meta.inningsNumber` (H1).
+  const safeOldArrayForPrior = Array.isArray(oldRawEvents)
+    ? oldRawEvents.filter((entry): entry is DeliveryEvent => isRecordObject(entry))
+    : [];
+  const safePriorOptions: ComputeInningsCommonPlayerOptions | undefined =
+    options.priorDeliveries !== undefined || options.allMatchDeliveries !== undefined
+      ? {
+          ...(Array.isArray(options.priorDeliveries)
+            ? {
+                priorDeliveries: options.priorDeliveries.filter((entry): entry is DeliveryEvent =>
+                  isRecordObject(entry)
+                ),
+              }
+            : {}),
+          ...(Array.isArray(options.allMatchDeliveries)
+            ? {
+                allMatchDeliveries: options.allMatchDeliveries.filter(
+                  (entry): entry is DeliveryEvent => isRecordObject(entry)
+                ),
+              }
+            : {}),
+        }
+      : undefined;
   const priorInningsDeliveries =
     meta.inningsNumber > 1
-      ? collectPriorInningsDeliveries(meta.inningsNumber, oldRawEvents, options)
+      ? collectPriorInningsDeliveries(meta.inningsNumber, safeOldArrayForPrior, safePriorOptions)
       : [];
+  if (
+    meta.inningsNumber > 1 &&
+    options.priorDeliveries !== undefined &&
+    !Array.isArray(options.priorDeliveries)
+  ) {
+    pushUniqueReconIssue(issues, seenIssueKeys, {
+      code: 'invalid-baseline-snapshot',
+      deliveryId: '',
+      sequence: 0,
+      severity: 'error',
+      message: 'Prior-innings delivery context is malformed (expected an array).',
+    });
+  }
+
+  const validatedPriorDeliveries: DeliveryEvent[] = [];
+  if (safeMatch && priorInningsDeliveries.length > 0) {
+    for (const priorEv of priorInningsDeliveries) {
+      const priorSideRes = resolveDeliverySidesSafely(safeMatch, priorEv);
+      if (priorSideRes.valid) {
+        validatedPriorDeliveries.push(priorEv);
+      } else {
+        pushUniqueReconIssue(issues, seenIssueKeys, {
+          code: priorSideRes.errorCode,
+          deliveryId: priorEv.id,
+          sequence: priorEv.sequence,
+          severity: 'error',
+          message: priorSideRes.message,
+        });
+      }
+    }
+  }
+
   const reconComputeOptions: ComputeInningsCommonPlayerOptions | undefined =
-    options.match || priorInningsDeliveries.length > 0
+    safeMatch || priorInningsDeliveries.length > 0
       ? {
-          ...(options.match ? { match: options.match } : {}),
+          ...(safeMatch ? { match: safeMatch } : {}),
           ...(meta.inningsNumber > 1 ? { priorDeliveries: priorInningsDeliveries } : {}),
         }
       : undefined;
 
-  const oldSorted = [...oldRawEvents]
-    .filter((e) => e.inningsNumber === meta.inningsNumber)
-    .sort((a, b) => a.sequence - b.sequence || a.timestamp - b.timestamp);
-  const candidateSorted = [...candidateRawEvents]
-    .filter((e) => e.inningsNumber === meta.inningsNumber)
-    .sort((a, b) => a.sequence - b.sequence || a.timestamp - b.timestamp);
-
   const oldComputed = computeInnings(
     meta,
     oldSorted,
-    battingSide,
+    safeBattingSide,
     config,
     playerNameMap,
     options.target,
@@ -2550,11 +3171,11 @@ export function reconstructInningsDeliveries(
   const baselineById = captureBaselineSnapshots(
     meta,
     oldSorted,
-    battingSide,
+    safeBattingSide,
     config,
     options.target,
     safeExternalPenalties,
-    options.match
+    safeMatch
   );
 
   // Determine whether this is an untouched replay (for ambiguity gating)
@@ -2566,6 +3187,7 @@ export function reconstructInningsDeliveries(
       const c = candidateSorted[i];
       if (!c || oldEv.id !== c.id || oldEv.sequence !== c.sequence) return true;
       return (
+        oldEv.matchId !== c.matchId ||
         oldEv.batRuns !== c.batRuns ||
         oldEv.extraType !== c.extraType ||
         oldEv.extraRuns !== c.extraRuns ||
@@ -2577,16 +3199,18 @@ export function reconstructInningsDeliveries(
         oldEv.penaltyRuns !== c.penaltyRuns ||
         oldEv.penaltyAwardedTo !== c.penaltyAwardedTo ||
         oldEv.swapStrikeBefore !== c.swapStrikeBefore ||
+        oldEv.manualBowler !== c.manualBowler ||
+        oldEv.manualIncomingBatterId !== c.manualIncomingBatterId ||
+        oldEv.manualIncomingBatterEnd !== c.manualIncomingBatterEnd ||
+        oldEv.battingSideId !== c.battingSideId ||
+        oldEv.bowlingSideId !== c.bowlingSideId ||
+        oldEv.bowlerReplacementReason !== c.bowlerReplacementReason ||
         oldEv.strikerId !== c.strikerId ||
         oldEv.nonStrikerId !== c.nonStrikerId ||
         oldEv.bowlerId !== c.bowlerId ||
         JSON.stringify(oldEv.wicket ?? null) !== JSON.stringify(c.wicket ?? null)
       );
     });
-
-  const issues: ReconstructionIssue[] = [];
-  const reconstructedEvents: DeliveryEvent[] = [];
-  const changedDeliveryIds: string[] = [];
 
   let strikerId: string | null = meta.openerStrikerId || null;
   let nonStrikerId: string | null = meta.openerNonStrikerId || null;
@@ -2602,10 +3226,21 @@ export function reconstructInningsDeliveries(
   const outPlayers = new Set<string>();
   const retiredHurtPlayers = new Set<string>();
   const bowlerLegalBalls = new Map<string, number>();
+  const validatedCurrentInningsDeliveries: DeliveryEvent[] = [];
+  let bowledCountSoFar = safeMatch
+    ? countBowledDeliveries(priorInningsDeliveries, isNonDeliveryMatchEvent)
+    : 0;
+  const seenLegalOverNumbers = new Set<number>();
 
   for (const ev of candidateSorted) {
     const nextEv = stripDerivedFreeHit(ev);
     const isRetirementOnly = isNonDeliveryMatchEvent(nextEv);
+    const deliveryCountBefore = bowledCountSoFar;
+    const enteringStrikerId = strikerId;
+    const enteringNonStrikerId = nonStrikerId;
+    const enteringBowlerId = currentBowlerId;
+    const wasAwaitingNewBowler: boolean = awaitingNewBowler;
+    const currentOverInProgress = seenLegalOverNumbers.has(Math.floor(legalBalls / bpo) + 1);
     const base = baselineById.get(nextEv.id);
     const isEditedTarget =
       editedIds.has(nextEv.id) ||
@@ -2616,7 +3251,7 @@ export function reconstructInningsDeliveries(
 
     const extrasValidation = validateDeliveryExtras(nextEv);
     if (!extrasValidation.valid) {
-      issues.push({
+      pushUniqueReconIssue(issues, seenIssueKeys, {
         code: 'disallowed-rule-violation',
         deliveryId: nextEv.id,
         sequence: nextEv.sequence,
@@ -2630,7 +3265,7 @@ export function reconstructInningsDeliveries(
       wickets >= maxWickets ||
       legalBalls >= maxLegalBalls;
     if (hasStreamChange && isCompleteBeforeBall) {
-      issues.push({
+      pushUniqueReconIssue(issues, seenIssueKeys, {
         code: 'delivery-after-innings-complete',
         deliveryId: nextEv.id,
         sequence: nextEv.sequence,
@@ -2866,23 +3501,82 @@ export function reconstructInningsDeliveries(
       }
     }
 
+    // Per-delivery Common Player / explicit side attribution / membership / replacement / per-side quota validation.
+    const candidateBowlerForValidation = !isRetirementOnly
+      ? nextEv.bowlerId || currentBowlerId || enteringBowlerId || ''
+      : '';
+    const cpReplayCheck = validateCommonPlayerDeliveryForReplay({
+      match: safeMatch,
+      matchValid,
+      cpEnabled,
+      membershipCanReplaySafely: membershipShape.canReplaySafely,
+      meta,
+      config,
+      effectiveConfig,
+      event: nextEv,
+      isRetirementOnly,
+      deliveryCountBefore,
+      enteringStrikerId,
+      enteringNonStrikerId,
+      enteringBowlerId,
+      facingStriker,
+      facingNonStriker,
+      candidateBowlerId: candidateBowlerForValidation,
+      wasAwaitingNewBowler,
+      lastOverBowlerId,
+      legalBalls,
+      bpo,
+      currentOverInProgress,
+      outPlayers,
+      retiredHurtPlayers,
+      validatedPriorForQuota: [...validatedPriorDeliveries, ...validatedCurrentInningsDeliveries],
+      issues,
+      seenIssueKeys,
+      seenMembershipIssueKeys,
+    });
+
+    // Do not allow an invalid edited bowler/batter to propagate as valid into subsequent deliveries.
+    if (cpReplayCheck.hasBlockingBowlerError && !isRetirementOnly) {
+      currentBowlerId = enteringBowlerId;
+      awaitingNewBowler = wasAwaitingNewBowler;
+    }
+
+    // Legacy warning-only quota tracking for non-CP matches (keyed per bowling side when known).
     if (
+      !cpEnabled &&
       !isRetirementOnly &&
       isLegalDelivery(nextEv, config) &&
       currentBowlerId &&
       config.maxOversPerBowler !== undefined
     ) {
-      const nextCount = (bowlerLegalBalls.get(currentBowlerId) || 0) + 1;
+      const legacyQuotaKey =
+        cpReplayCheck.sideRes && cpReplayCheck.sideRes.valid
+          ? `${cpReplayCheck.sideRes.bowlingSideId}:${currentBowlerId}`
+          : currentBowlerId;
+      const nextCount = (bowlerLegalBalls.get(legacyQuotaKey) || 0) + 1;
       if (hasStreamChange && nextCount > config.maxOversPerBowler * bpo) {
-        issues.push({
-          code: 'bowler-max-overs-exceeded',
-          deliveryId: nextEv.id,
-          sequence: nextEv.sequence,
-          severity: 'warning',
-          message: `Bowler exceeds maxOversPerBowler (${config.maxOversPerBowler}) at ball #${nextEv.sequence}.`,
-        });
+        pushUniqueReconIssue(
+          issues,
+          seenIssueKeys,
+          {
+            code: 'bowler-max-overs-exceeded',
+            deliveryId: nextEv.id,
+            sequence: nextEv.sequence,
+            severity: 'warning',
+            message: `Bowler exceeds maxOversPerBowler (${config.maxOversPerBowler}) at ball #${nextEv.sequence}.`,
+          },
+          currentBowlerId,
+          cpReplayCheck.sideRes && cpReplayCheck.sideRes.valid
+            ? cpReplayCheck.sideRes.bowlingSideId
+            : undefined
+        );
       }
-      bowlerLegalBalls.set(currentBowlerId, nextCount);
+      bowlerLegalBalls.set(legacyQuotaKey, nextCount);
+    }
+
+    // Track ONLY verified valid-attribution deliveries for subsequent per-side quota calculations.
+    if (safeMatch && cpReplayCheck.sideRes && cpReplayCheck.sideRes.valid) {
+      validatedCurrentInningsDeliveries.push(nextEv);
     }
 
     // Track Free Hit & wicket consistency
@@ -2945,18 +3639,27 @@ export function reconstructInningsDeliveries(
     if (
       nextEv.strikerId !== ev.strikerId ||
       nextEv.nonStrikerId !== ev.nonStrikerId ||
-      nextEv.bowlerId !== ev.bowlerId
+      nextEv.bowlerId !== ev.bowlerId ||
+      nextEv.battingSideId !== ev.battingSideId ||
+      nextEv.bowlingSideId !== ev.bowlingSideId ||
+      nextEv.bowlerReplacementReason !== ev.bowlerReplacementReason
     ) {
       changedDeliveryIds.push(nextEv.id);
     }
     reconstructedEvents.push(nextEv);
 
-    // Advance crease/match state using facing batters
-    strikerId = facingStriker;
-    nonStrikerId = facingNonStriker;
+    // Advance crease/match state using facing batters (unless rejected by CP batter eligibility check).
+    if (!cpReplayCheck.hasBlockingBatterError) {
+      strikerId = facingStriker;
+      nonStrikerId = facingNonStriker;
+    }
 
     const legal = isLegalDelivery(nextEv, config);
     totalRuns += getDeliveryRuns(nextEv, config).totalRuns;
+    if (!isRetirementOnly) {
+      seenLegalOverNumbers.add(Math.floor(legalBalls / bpo) + 1);
+      bowledCountSoFar += 1;
+    }
     if (legal) legalBalls += 1;
 
     if (effectiveWicket) {
@@ -3035,13 +3738,23 @@ export function reconstructInningsDeliveries(
   const computed = computeInnings(
     meta,
     reconstructedEvents,
-    battingSide,
+    safeBattingSide,
     config,
     playerNameMap,
     options.target,
     safeExternalPenalties,
     reconComputeOptions
   );
+
+  // Deterministically surface any blocking CP / attribution validation issues from computeInnings
+  // inside recon.issues so callers inspecting recon.issues never miss them (no duplicate reporting).
+  if (computed.validationIssues) {
+    for (const vIssue of computed.validationIssues) {
+      const mapped = mapCommonPlayerIssueToReconIssue(vIssue);
+      if (!mapped) continue;
+      pushUniqueReconIssue(issues, seenIssueKeys, mapped, vIssue.playerId, vIssue.sideId);
+    }
+  }
 
   // Hard-block edits/deletions making Innings 1 incomplete while Innings 2 already contains deliveries
   if (
@@ -3050,7 +3763,7 @@ export function reconstructInningsDeliveries(
     oldComputed.isComplete &&
     !computed.isComplete
   ) {
-    issues.push({
+    pushUniqueReconIssue(issues, seenIssueKeys, {
       code: 'innings-1-incomplete-with-innings-2',
       deliveryId: '',
       sequence: options.editedSequence ?? 0,
