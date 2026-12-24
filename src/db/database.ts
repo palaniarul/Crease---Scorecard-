@@ -1,11 +1,48 @@
 import Dexie, { type Table } from 'dexie';
-import type { BackupPayload, DeliveryEvent, Match, Player, Team } from '../types/cricket';
+import type {
+  BackupPayload,
+  BowlerReplacementReason,
+  DeliveryEvent,
+  ExtraType,
+  Match,
+  MatchMembershipAction,
+  MatchMembershipEvent,
+  MatchMembershipReason,
+  Player,
+  Team,
+} from '../types/cricket';
+import {
+  computeMaxWicketsFromConfig,
+  countBowledDeliveries,
+  getBowlerLegalBallsForSide,
+  getEligibleRosterForSideAtDeliveryCount,
+  getMembershipStateAtDeliveryCount,
+  isCommonPlayerEnabled,
+  resolveDeliverySides,
+  validateCommonPlayerDeliveryEligibility,
+  validateMembershipChangeAgainstActiveRoles,
+  type EligibilityIssue,
+  type ForcedMembershipExceptionReason,
+  type MembershipChangeIssue,
+} from '../engine/commonPlayer';
 import {
   computeInnings,
   computeMatchResult,
+  DISMISSAL_LABELS,
+  generateId,
+  getEffectiveMatchConfig,
   getExternalFieldingPenaltyRuns,
   getMatchSidesForInnings,
+  isDismissalAllowedByRules,
+  isLegalDelivery,
+  isNonDeliveryMatchEvent,
 } from '../engine/scoring';
+import {
+  buildRecordedDeliveryEvent,
+  isExtraAllowedByRules,
+  isMatchWritable,
+  stripDerivedDeliveryFields,
+} from '../utils/scoringUi';
 import {
   buildRestorePlan,
   LATEST_BACKUP_SCHEMA_VERSION,
@@ -395,5 +432,936 @@ export async function clearAllData(): Promise<void> {
       db.matches.clear(),
       db.deliveries.clear(),
     ]);
+  });
+}
+
+// ============================================================================
+// CP-4 Transactional Runtime Integration Helpers
+// ============================================================================
+
+const CP4_VALID_BOWLER_REPLACEMENT_REASONS = new Set<string>([
+  'common-player-switch',
+  'sole-remaining-batter',
+  'injury',
+  'unable-to-continue',
+  'manual',
+]);
+
+const CP4_FORCED_BOWLER_REPLACEMENT_REASONS = new Set<string>([
+  'sole-remaining-batter',
+  'injury',
+  'unable-to-continue',
+]);
+
+const CP4_VALID_MEMBERSHIP_ACTIONS = new Set<string>([
+  'add-side',
+  'activate-side',
+  'deactivate-side',
+  'promote-common',
+  'remove',
+]);
+
+function sortDeliveriesChronologically(deliveries: readonly DeliveryEvent[]): DeliveryEvent[] {
+  return [...deliveries].sort((a, b) => a.sequence - b.sequence || a.timestamp - b.timestamp);
+}
+
+function getUnfinishedOverBowlerId(
+  inn: ReturnType<typeof computeInnings>
+): string | null {
+  // End-of-over sets awaitingNewBowler=true WITHOUT clearing currentBowlerId.
+  // Only treat currentBowlerId as committed when the current over is genuinely unfinished.
+  return !inn.awaitingNewBowler && inn.currentOverBalls.length > 0
+    ? inn.currentBowlerId
+    : null;
+}
+
+function computeAuthoritativeMatchInnings(
+  match: Match,
+  allDeliveries: DeliveryEvent[],
+  playerNameMap: Record<string, string> = {}
+) {
+  const inn1Sides = getMatchSidesForInnings(match, 1);
+  const inn1 = computeInnings(
+    match.inningsMeta[1],
+    allDeliveries,
+    inn1Sides.battingSide,
+    match.config,
+    playerNameMap,
+    undefined,
+    getExternalFieldingPenaltyRuns(allDeliveries, 1),
+    { match }
+  );
+
+  let inn2: ReturnType<typeof computeInnings> | undefined;
+  let inn2Sides: ReturnType<typeof getMatchSidesForInnings> | undefined;
+  if (match.inningsMeta[2]) {
+    inn2Sides = getMatchSidesForInnings(match, 2);
+    inn2 = computeInnings(
+      match.inningsMeta[2],
+      allDeliveries,
+      inn2Sides.battingSide,
+      match.config,
+      playerNameMap,
+      inn1.totalRuns + 1,
+      getExternalFieldingPenaltyRuns(allDeliveries, 2),
+      { match }
+    );
+  }
+
+  const activeInningsNumber: 1 | 2 = match.inningsMeta[2] ? 2 : 1;
+  const activeInnings = activeInningsNumber === 2 && inn2 ? inn2 : inn1;
+  const activeSides = activeInningsNumber === 2 && inn2Sides ? inn2Sides : inn1Sides;
+
+  return { inn1, inn2, inn1Sides, inn2Sides, activeInningsNumber, activeInnings, activeSides };
+}
+
+function getRemainingEligibleBattersAtCount(
+  match: Match,
+  battingSideId: string,
+  activeInnings: ReturnType<typeof computeInnings>,
+  deliveryCountBefore: number
+): string[] {
+  const roster = isCommonPlayerEnabled(match)
+    ? getEligibleRosterForSideAtDeliveryCount(match, battingSideId, deliveryCountBefore)
+    : activeInnings.availableBatters;
+  const effCfg = getEffectiveMatchConfig(match.config);
+  const excluded = new Set<string>();
+  for (const b of activeInnings.battingStats) {
+    if (b.isOut) excluded.add(b.playerId);
+    if (!effCfg.allowRetiredHurtReturn && b.isRetiredHurt) excluded.add(b.playerId);
+  }
+  return Array.from(new Set(roster)).filter((id) => !excluded.has(id));
+}
+
+/**
+ * Returns any membership events in `match.membershipHistory` whose
+ * `effectiveAfterDeliveryCount` strictly exceeds `deliveryCount`.
+ * Used to detect undo operations crossing a membership-event boundary
+ * without deleting or rewriting append-only history.
+ */
+export function getMembershipEventsBeyondDeliveryCount(
+  match: Match,
+  deliveryCount: number
+): MatchMembershipEvent[] {
+  if (!isCommonPlayerEnabled(match) || !Array.isArray(match.membershipHistory)) {
+    return [];
+  }
+  return match.membershipHistory.filter(
+    (ev) =>
+      ev &&
+      typeof ev.effectiveAfterDeliveryCount === 'number' &&
+      Number.isInteger(ev.effectiveAfterDeliveryCount) &&
+      ev.effectiveAfterDeliveryCount > deliveryCount
+  );
+}
+
+export interface RecordDeliveryAtomicallyInput {
+  matchId: string;
+  /** Optional expected active innings from UI; mismatched value is rejected as stale. */
+  expectedInningsNumber?: 1 | 2;
+  deliveryId?: string;
+  strikerId: string;
+  nonStrikerId?: string | null;
+  bowlerId: string;
+  isSwapped?: boolean;
+  manualBowler?: boolean;
+  manualIncomingBatterId?: string;
+  manualIncomingBatterEnd?: 'striker' | 'non-striker';
+  batRuns: number;
+  extraType?: ExtraType;
+  extraRuns: number;
+  wicket?: DeliveryEvent['wicket'];
+  note?: string;
+  /** Optional explicit side attribution. Validated strictly if provided; auto-populated in CP mode. */
+  battingSideId?: string;
+  bowlingSideId?: string;
+  /** Optional structured replacement reason; persisted only when applicable and valid. */
+  bowlerReplacementReason?: BowlerReplacementReason;
+  playerNameMap?: Record<string, string>;
+  now?: number;
+}
+
+export type RecordDeliveryAtomicallyResult =
+  | { status: 'saved'; delivery: DeliveryEvent; match: Match }
+  | { status: 'abandoned' }
+  | { status: 'rule-blocked'; error: string }
+  | { status: 'validation-blocked'; error: string; issues: EligibilityIssue[] };
+
+/**
+ * Atomically reads the latest match and deliveries inside a single Dexie read-write
+ * transaction, recomputes authoritative innings state, validates match rules and
+ * Common Player eligibility BEFORE any write, persists the delivery, sets
+ * `rulesLockedAt` on the first delivery, and refreshes the match summary.
+ */
+export async function recordDeliveryAtomically(
+  input: RecordDeliveryAtomicallyInput
+): Promise<RecordDeliveryAtomicallyResult> {
+  return await db.transaction('rw', [db.matches, db.deliveries], async () => {
+    const latest = await db.matches.get(input.matchId);
+    if (!latest || !isMatchWritable(latest.status)) {
+      return { status: 'abandoned' as const };
+    }
+
+    if (input.extraType && !isExtraAllowedByRules(input.extraType, latest.config)) {
+      return {
+        status: 'rule-blocked' as const,
+        error: `${input.extraType.replace('-', ' ')} extras are disabled by this match's rules.`,
+      };
+    }
+    if (
+      input.wicket &&
+      !isDismissalAllowedByRules(input.wicket.dismissalType, latest.config)
+    ) {
+      return {
+        status: 'rule-blocked' as const,
+        error: `${DISMISSAL_LABELS[input.wicket.dismissalType]} is disabled by this match's rules.`,
+      };
+    }
+
+    const allLatest = await db.deliveries.where('matchId').equals(input.matchId).toArray();
+    const allOrdered = sortDeliveriesChronologically(allLatest);
+    const {
+      inn1,
+      activeInningsNumber,
+      activeInnings,
+      activeSides,
+    } = computeAuthoritativeMatchInnings(latest, allOrdered, input.playerNameMap);
+
+    if (
+      input.expectedInningsNumber !== undefined &&
+      input.expectedInningsNumber !== activeInningsNumber
+    ) {
+      return {
+        status: 'validation-blocked' as const,
+        error: 'The active innings changed since this screen loaded. Please refresh and retry.',
+        issues: [],
+      };
+    }
+
+    if (activeInnings.hasBlockingValidationErrors) {
+      const firstError = activeInnings.validationIssues?.find((i) => i.severity === 'error');
+      return {
+        status: 'validation-blocked' as const,
+        error:
+          firstError?.message ||
+          'Cannot record delivery because existing match state has blocking validation errors.',
+        issues: [],
+      };
+    }
+
+    if (activeInnings.isComplete) {
+      return {
+        status: 'validation-blocked' as const,
+        error: 'This innings is already complete.',
+        issues: [],
+      };
+    }
+
+    // Validate explicit side attribution strictly in BOTH explicit CP and legacy modes.
+    const sideRes = resolveDeliverySides(latest, {
+      inningsNumber: activeInningsNumber,
+      battingSideId: input.battingSideId,
+      bowlingSideId: input.bowlingSideId,
+    });
+    if (!sideRes.valid) {
+      return {
+        status: 'validation-blocked' as const,
+        error: sideRes.message,
+        issues: [
+          {
+            code: sideRes.errorCode,
+            message: sideRes.message,
+          },
+        ],
+      };
+    }
+
+    const cpEnabled = isCommonPlayerEnabled(latest);
+    const deliveryCountBefore = countBowledDeliveries(allOrdered, isNonDeliveryMatchEvent);
+    const currentUnfinishedOverBowlerId = getUnfinishedOverBowlerId(activeInnings);
+    const isRetirementOnly = Boolean(
+      input.wicket && isNonDeliveryMatchEvent({ wicket: input.wicket } as DeliveryEvent)
+    );
+    const effNonStrikerId = input.nonStrikerId ?? '';
+
+    const isMidOverReplacement = Boolean(
+      !isRetirementOnly &&
+        !activeInnings.awaitingNewBowler &&
+        currentUnfinishedOverBowlerId &&
+        input.bowlerId &&
+        input.bowlerId !== currentUnfinishedOverBowlerId
+    );
+    const enteringBowlerEnteredBatting = Boolean(
+      currentUnfinishedOverBowlerId &&
+        (input.strikerId === currentUnfinishedOverBowlerId ||
+          effNonStrikerId === currentUnfinishedOverBowlerId)
+    );
+
+    // Reject malformed bowlerReplacementReason if explicitly supplied.
+    if (
+      input.bowlerReplacementReason !== undefined &&
+      (typeof input.bowlerReplacementReason !== 'string' ||
+        !CP4_VALID_BOWLER_REPLACEMENT_REASONS.has(input.bowlerReplacementReason))
+    ) {
+      return {
+        status: 'validation-blocked' as const,
+        error: `Invalid bowler replacement reason "${String(input.bowlerReplacementReason)}".`,
+        issues: [],
+      };
+    }
+
+    let persistedReplacementReason: BowlerReplacementReason | undefined;
+    if (isMidOverReplacement && input.bowlerReplacementReason) {
+      persistedReplacementReason = input.bowlerReplacementReason;
+    }
+
+    if (cpEnabled) {
+      // On retirement-only events, still validate batting side eligibility and explicit sides,
+      // without falsely blocking on bowling quota/previous-over restrictions.
+      const remainingEligibleBatters = getRemainingEligibleBattersAtCount(
+        latest,
+        sideRes.battingSideId,
+        activeInnings,
+        deliveryCountBefore
+      );
+
+      if (isRetirementOnly) {
+        const snapshot = getMembershipStateAtDeliveryCount(latest, deliveryCountBefore);
+        const batEligibleSet = new Set(
+          sideRes.battingSideId === latest.sideA.id
+            ? snapshot.sideA.eligibleIds
+            : snapshot.sideB.eligibleIds
+        );
+        const retIssues: EligibilityIssue[] = [];
+        if (input.strikerId && !batEligibleSet.has(input.strikerId)) {
+          retIssues.push({
+            code: 'batter-not-eligible-on-side',
+            playerId: input.strikerId,
+            sideId: sideRes.battingSideId,
+            message: `Striker "${input.strikerId}" is not eligible for batting side "${sideRes.battingSideId}".`,
+          });
+        }
+        if (effNonStrikerId && !batEligibleSet.has(effNonStrikerId)) {
+          retIssues.push({
+            code: 'batter-not-eligible-on-side',
+            playerId: effNonStrikerId,
+            sideId: sideRes.battingSideId,
+            message: `Non-striker "${effNonStrikerId}" is not eligible for batting side "${sideRes.battingSideId}".`,
+          });
+        }
+        if (input.wicket?.nextBatterId && !batEligibleSet.has(input.wicket.nextBatterId)) {
+          retIssues.push({
+            code: 'pending-batter-not-eligible-on-side',
+            playerId: input.wicket.nextBatterId,
+            sideId: sideRes.battingSideId,
+            message: `Pending incoming batter "${input.wicket.nextBatterId}" is not eligible for batting side "${sideRes.battingSideId}".`,
+          });
+        }
+        if (retIssues.length > 0) {
+          return {
+            status: 'validation-blocked' as const,
+            error: retIssues[0].message,
+            issues: retIssues,
+          };
+        }
+      } else {
+        if (!input.strikerId || !input.bowlerId) {
+          return {
+            status: 'validation-blocked' as const,
+            error: 'Assign striker and bowler first.',
+            issues: [],
+          };
+        }
+
+        // Enforce required reason for forced mid-over replacement where departing bowler enters batting.
+        if (
+          isMidOverReplacement &&
+          enteringBowlerEnteredBatting &&
+          input.manualBowler === true &&
+          (!persistedReplacementReason ||
+            !CP4_FORCED_BOWLER_REPLACEMENT_REASONS.has(persistedReplacementReason))
+        ) {
+          return {
+            status: 'validation-blocked' as const,
+            error:
+              'Forced mid-over bowler replacement requires a valid bowlerReplacementReason (sole-remaining-batter, injury, or unable-to-continue).',
+            issues: [],
+          };
+        }
+
+        const isPendingManualBatter = Boolean(
+          input.manualIncomingBatterId &&
+            input.manualIncomingBatterId !== input.strikerId &&
+            input.manualIncomingBatterId !== effNonStrikerId
+        );
+        const pendingIncomingBatterId =
+          input.wicket?.nextBatterId ||
+          (isPendingManualBatter ? input.manualIncomingBatterId : undefined);
+
+        const bowlerLegalBallsForSide = getBowlerLegalBallsForSide(
+          latest,
+          allOrdered,
+          input.bowlerId,
+          sideRes.bowlingSideId,
+          isLegalDelivery
+        );
+
+        const eligResult = validateCommonPlayerDeliveryEligibility({
+          match: latest,
+          inningsNumber: activeInningsNumber,
+          deliveryCountBefore,
+          battingSideId: sideRes.battingSideId,
+          bowlingSideId: sideRes.bowlingSideId,
+          strikerId: input.strikerId,
+          nonStrikerId: effNonStrikerId || null,
+          pendingIncomingBatterId,
+          bowlerId: input.bowlerId,
+          fielderId: input.wicket?.fielderId || null,
+          isNewOver: activeInnings.awaitingNewBowler,
+          isMidOverReplacement,
+          explicitlySelectedByScorer: input.manualBowler === true,
+          lastOverBowlerIdForSide: activeInnings.lastOverBowlerId,
+          bowlerLegalBallsForSide,
+          currentUnfinishedOverBowlerId,
+          remainingEligibleBatters,
+        });
+
+        if (!eligResult.valid) {
+          return {
+            status: 'validation-blocked' as const,
+            error: eligResult.issues[0]?.message || 'Delivery failed Common Player eligibility validation.',
+            issues: eligResult.issues,
+          };
+        }
+      }
+    }
+
+    const sequence = await getNextMatchDeliverySequence(input.matchId);
+    const now = input.now ?? Date.now();
+    const rawEvent = buildRecordedDeliveryEvent({
+      id: input.deliveryId || generateId('d'),
+      matchId: input.matchId,
+      inningsNumber: activeInningsNumber,
+      sequence,
+      timestamp: now,
+      effStrikerId: input.strikerId,
+      effNonStrikerId,
+      effBowlerId: input.bowlerId,
+      isSwapped: Boolean(input.isSwapped),
+      manualBowler: Boolean(input.manualBowler),
+      manualIncomingBatterId: input.manualIncomingBatterId,
+      manualIncomingBatterEnd: input.manualIncomingBatterId
+        ? input.manualIncomingBatterEnd || activeInnings.awaitingBatterEnd || 'striker'
+        : undefined,
+      batRuns: input.batRuns,
+      extraType: input.extraType,
+      extraRuns: input.extraRuns,
+      wicket: input.wicket,
+      note: input.note,
+      // Explicitly persist side attribution for CP deliveries (or caller-validated explicit legacy sides).
+      battingSideId:
+        cpEnabled || input.battingSideId !== undefined ? sideRes.battingSideId : undefined,
+      bowlingSideId:
+        cpEnabled || input.bowlingSideId !== undefined ? sideRes.bowlingSideId : undefined,
+      bowlerReplacementReason: cpEnabled ? persistedReplacementReason : undefined,
+    });
+    const event = stripDerivedDeliveryFields(rawEvent);
+
+    // Pre-write safety verification in explicit CP mode: NEVER persist a delivery that
+    // triggers blocking validation errors inside computeInnings (do not rely on refreshMatchSummary).
+    if (cpEnabled) {
+      const candidateAll = [...allOrdered, event];
+      const verifyInn = computeInnings(
+        latest.inningsMeta[activeInningsNumber]!,
+        candidateAll,
+        activeSides.battingSide,
+        latest.config,
+        input.playerNameMap,
+        activeInningsNumber === 2 ? inn1.totalRuns + 1 : undefined,
+        getExternalFieldingPenaltyRuns(candidateAll, activeInningsNumber),
+        { match: latest }
+      );
+      if (verifyInn.hasBlockingValidationErrors) {
+        const firstError = verifyInn.validationIssues?.find((i) => i.severity === 'error');
+        return {
+          status: 'validation-blocked' as const,
+          error:
+            firstError?.message ||
+            'Delivery failed innings validation and was not saved.',
+          issues: [],
+        };
+      }
+    }
+
+    await db.deliveries.put(event);
+    if (allOrdered.length === 0 && latest.config.rulesLockedAt === undefined) {
+      await db.matches.put({
+        ...latest,
+        config: { ...latest.config, rulesLockedAt: now },
+        updatedAt: now,
+      });
+    }
+    const refreshed = await refreshMatchSummary(input.matchId);
+    return { status: 'saved' as const, delivery: event, match: refreshed || latest };
+  });
+}
+
+export interface MembershipChangeSpec {
+  id?: string;
+  playerId: string;
+  sideId?: string;
+  action: MatchMembershipAction;
+  reason?: MatchMembershipReason;
+  bowlerReplacementReason?: BowlerReplacementReason;
+}
+
+export interface ApplyMembershipChangeAtomicallyInput {
+  matchId: string;
+  /** One event or an ordered atomic group (e.g. ['promote-common', 'add-side']). */
+  events: MembershipChangeSpec[];
+  /** Required when removing/deactivating an active or unfinished-over bowler via forced exception. */
+  forcedException?: {
+    reason: ForcedMembershipExceptionReason;
+    replacementBowlerId?: string | null;
+    explicitlySelectedByScorer?: boolean;
+    /** Optional override for fail-closed tests; defaults to computed legal balls for side. */
+    replacementBowlerLegalBallsForSide?: number;
+  };
+  /** Optional active fielder ID for independent fielding-role protection (never silently cleared). */
+  activeFielderId?: string | null;
+  playerNameMap?: Record<string, string>;
+  now?: number;
+}
+
+export type ApplyMembershipChangeAtomicallyResult =
+  | {
+      status: 'saved';
+      match: Match;
+      appendedEvents: MatchMembershipEvent[];
+      effectiveAfterDeliveryCount: number;
+      replacementBowlerId?: string;
+      unfinishedOverNumber?: number;
+      unfinishedOverLegalBalls?: number;
+    }
+  | { status: 'abandoned' }
+  | {
+      status: 'validation-blocked';
+      error: string;
+      issues: MembershipChangeIssue[];
+      requiresExplicitBowlerReplacement?: boolean;
+    };
+
+/**
+ * Atomically validates and appends one or more match-time membership events inside a
+ * single Dexie read-write transaction over `matches` and `deliveries`.
+ *
+ * - Never mutates `match.commonPlayerIds` or rewrites existing `membershipHistory`.
+ * - Never modifies completed deliveries or restarts unfinished overs.
+ * - Derives `effectiveAfterDeliveryCount` via `countBowledDeliveries` (wides/no-balls
+ *   included; non-delivery retirement/timed-out events excluded).
+ * - Derives `currentUnfinishedOverBowlerId` strictly when
+ *   `!inn.awaitingNewBowler && inn.currentOverBalls.length > 0`.
+ * - Fails closed when validation fails or replacement quota count is missing/invalid.
+ */
+export async function applyMembershipChangeAtomically(
+  input: ApplyMembershipChangeAtomicallyInput
+): Promise<ApplyMembershipChangeAtomicallyResult> {
+  return await db.transaction('rw', [db.matches, db.deliveries], async () => {
+    const latest = await db.matches.get(input.matchId);
+    if (!latest || !isMatchWritable(latest.status)) {
+      return { status: 'abandoned' as const };
+    }
+
+    if (!isCommonPlayerEnabled(latest)) {
+      return {
+        status: 'validation-blocked' as const,
+        error: 'Common Player mode is not enabled for this match.',
+        issues: [],
+      };
+    }
+
+    if (!Array.isArray(input.events) || input.events.length === 0) {
+      return {
+        status: 'validation-blocked' as const,
+        error: 'At least one membership change event is required.',
+        issues: [],
+      };
+    }
+
+    const allLatest = await db.deliveries.where('matchId').equals(input.matchId).toArray();
+    const allOrdered = sortDeliveriesChronologically(allLatest);
+    const effectiveAfterDeliveryCount = countBowledDeliveries(allOrdered, isNonDeliveryMatchEvent);
+
+    const { activeInnings } = computeAuthoritativeMatchInnings(
+      latest,
+      allOrdered,
+      input.playerNameMap
+    );
+
+    if (activeInnings.hasBlockingValidationErrors) {
+      const firstError = activeInnings.validationIssues?.find((i) => i.severity === 'error');
+      return {
+        status: 'validation-blocked' as const,
+        error:
+          firstError?.message ||
+          'Cannot change membership because existing match state has blocking validation errors.',
+        issues: [],
+      };
+    }
+
+    // End-of-over leaves currentBowlerId populated while awaitingNewBowler=true.
+    // Only treat the bowler as committed/active when NOT awaiting a new over bowler.
+    const currentUnfinishedOverBowlerId = getUnfinishedOverBowlerId(activeInnings);
+    const activeBowlerId = activeInnings.awaitingNewBowler ? null : activeInnings.currentBowlerId;
+
+    const remainingEligibleBatters = getRemainingEligibleBattersAtCount(
+      latest,
+      activeInnings.battingSideId,
+      activeInnings,
+      effectiveAfterDeliveryCount
+    );
+
+    let forcedExceptionInput:
+      | {
+          reason: ForcedMembershipExceptionReason;
+          replacementBowlerId?: string | null;
+          explicitlySelectedByScorer?: boolean;
+          replacementLastOverBowlerIdForSide?: string | null;
+          replacementBowlerLegalBallsForSide?: number;
+          remainingEligibleBatters?: readonly string[];
+        }
+      | undefined;
+
+    if (input.forcedException) {
+      const repId = input.forcedException.replacementBowlerId ?? undefined;
+      const computedLegalBalls =
+        input.forcedException.replacementBowlerLegalBallsForSide !== undefined
+          ? input.forcedException.replacementBowlerLegalBallsForSide
+          : repId
+            ? getBowlerLegalBallsForSide(
+                latest,
+                allOrdered,
+                repId,
+                activeInnings.bowlingSideId,
+                isLegalDelivery
+              )
+            : undefined;
+      forcedExceptionInput = {
+        reason: input.forcedException.reason,
+        replacementBowlerId: repId,
+        explicitlySelectedByScorer: input.forcedException.explicitlySelectedByScorer,
+        replacementLastOverBowlerIdForSide: activeInnings.lastOverBowlerId,
+        replacementBowlerLegalBallsForSide: computedLegalBalls,
+        remainingEligibleBatters,
+      };
+    }
+
+    const activeRoles = {
+      strikerId: activeInnings.strikerId,
+      nonStrikerId: activeInnings.nonStrikerId,
+      activeBowlerId,
+      activeFielderId: input.activeFielderId ?? null,
+      currentUnfinishedOverBowlerId,
+      bowlingSideId: activeInnings.bowlingSideId,
+    };
+
+    const existingHistory = Array.isArray(latest.membershipHistory)
+      ? latest.membershipHistory
+      : [];
+    if (latest.membershipHistory !== undefined && !Array.isArray(latest.membershipHistory)) {
+      return {
+        status: 'validation-blocked' as const,
+        error: 'Existing match membershipHistory is malformed and cannot be modified safely.',
+        issues: [],
+      };
+    }
+
+    const now = input.now ?? Date.now();
+    const appendedEvents: MatchMembershipEvent[] = [];
+    const seenEventIds = new Set(existingHistory.map((ev) => ev.id));
+    let simulatedHistory = [...existingHistory];
+    let simulatedMatch: Match = { ...latest, membershipHistory: simulatedHistory };
+    let usedForcedReplacement = false;
+
+    for (const spec of input.events) {
+      if (!spec || typeof spec.playerId !== 'string' || spec.playerId.trim() === '') {
+        return {
+          status: 'validation-blocked' as const,
+          error: 'Membership change requires a valid non-empty playerId.',
+          issues: [],
+        };
+      }
+      if (!CP4_VALID_MEMBERSHIP_ACTIONS.has(spec.action)) {
+        return {
+          status: 'validation-blocked' as const,
+          error: `Invalid membership action "${String(spec.action)}".`,
+          issues: [],
+        };
+      }
+      if (
+        spec.bowlerReplacementReason !== undefined &&
+        !CP4_VALID_BOWLER_REPLACEMENT_REASONS.has(spec.bowlerReplacementReason)
+      ) {
+        return {
+          status: 'validation-blocked' as const,
+          error: `Invalid bowlerReplacementReason "${String(spec.bowlerReplacementReason)}".`,
+          issues: [],
+        };
+      }
+
+      if (spec.action !== 'promote-common') {
+        if (
+          typeof spec.sideId !== 'string' ||
+          (spec.sideId !== latest.sideA.id && spec.sideId !== latest.sideB.id)
+        ) {
+          return {
+            status: 'validation-blocked' as const,
+            error: `Membership action "${spec.action}" requires a valid match sideId.`,
+            issues: [
+              {
+                code: 'invalid-side-id',
+                playerId: spec.playerId,
+                sideId: spec.sideId,
+                message: `Action "${spec.action}" requires a valid match sideId.`,
+              },
+            ],
+          };
+        }
+      }
+
+      if (spec.action === 'remove' || spec.action === 'deactivate-side') {
+        const check = validateMembershipChangeAgainstActiveRoles({
+          match: simulatedMatch,
+          deliveryCountBefore: effectiveAfterDeliveryCount,
+          event: {
+            playerId: spec.playerId,
+            sideId: spec.sideId,
+            action: spec.action,
+            effectiveAfterDeliveryCount,
+          },
+          activeRoles,
+          forcedException: forcedExceptionInput,
+        });
+        if (!check.valid) {
+          return {
+            status: 'validation-blocked' as const,
+            error: check.issues[0]?.message || 'Membership change violates active-role protection.',
+            issues: check.issues,
+            requiresExplicitBowlerReplacement: check.requiresExplicitBowlerReplacement,
+          };
+        }
+        if (
+          forcedExceptionInput &&
+          (spec.playerId === currentUnfinishedOverBowlerId || spec.playerId === activeBowlerId)
+        ) {
+          usedForcedReplacement = true;
+        }
+      }
+
+      let id = spec.id && spec.id.trim() !== '' ? spec.id.trim() : generateId('mem');
+      while (seenEventIds.has(id)) {
+        id = generateId('mem');
+      }
+      seenEventIds.add(id);
+
+      const newEvent: MatchMembershipEvent = {
+        id,
+        playerId: spec.playerId,
+        ...(spec.action !== 'promote-common' && spec.sideId ? { sideId: spec.sideId } : {}),
+        action: spec.action,
+        effectiveAfterDeliveryCount,
+        ...(spec.reason ? { reason: spec.reason } : {}),
+        ...(spec.bowlerReplacementReason
+          ? { bowlerReplacementReason: spec.bowlerReplacementReason }
+          : {}),
+        recordedAt: now,
+      };
+      appendedEvents.push(newEvent);
+      simulatedHistory = [...simulatedHistory, newEvent];
+      simulatedMatch = { ...latest, membershipHistory: simulatedHistory };
+
+      // Replay check on the evolving match snapshot to ensure no error-severity membership issue is introduced.
+      const replayCheck = getMembershipStateAtDeliveryCount(
+        simulatedMatch,
+        effectiveAfterDeliveryCount
+      );
+      const replayError = replayCheck.issues.find(
+        (iss) => iss.severity === 'error' && iss.eventId === newEvent.id
+      );
+      if (replayError) {
+        return {
+          status: 'validation-blocked' as const,
+          error: replayError.message,
+          issues: [],
+        };
+      }
+    }
+
+    const updatedMatch: Match = {
+      ...latest,
+      membershipHistory: simulatedHistory,
+      updatedAt: now,
+    };
+    await db.matches.put(updatedMatch);
+    const refreshed = await refreshMatchSummary(input.matchId);
+
+    const currentOverBall = activeInnings.currentOverBalls[0];
+    const currentOverLegalBalls = activeInnings.currentOverBalls.filter((b) => b.isLegal).length;
+
+    return {
+      status: 'saved' as const,
+      match: refreshed || updatedMatch,
+      appendedEvents,
+      effectiveAfterDeliveryCount,
+      ...(usedForcedReplacement && forcedExceptionInput?.replacementBowlerId
+        ? {
+            replacementBowlerId: forcedExceptionInput.replacementBowlerId,
+            unfinishedOverNumber: currentOverBall?.overNumber,
+            unfinishedOverLegalBalls: currentOverLegalBalls,
+          }
+        : {}),
+    };
+  });
+}
+
+export interface StartSecondInningsAtomicallyInput {
+  matchId: string;
+  openerStrikerId: string;
+  openerNonStrikerId?: string;
+  openingBowlerId: string;
+  playerNameMap?: Record<string, string>;
+  now?: number;
+}
+
+export type StartSecondInningsAtomicallyResult =
+  | { status: 'started'; match: Match; maxWicketsAtStart: number; target: number }
+  | { status: 'abandoned' }
+  | { status: 'exists' }
+  | { status: 'validation-blocked'; error: string };
+
+/**
+ * Atomically starts the 2nd innings inside a Dexie read-write transaction by
+ * recomputing authoritative 1st-innings totals from IndexedDB and freezing
+ * `inningsMeta[2].maxWicketsAtStart`.
+ */
+export async function startSecondInningsAtomically(
+  input: StartSecondInningsAtomicallyInput
+): Promise<StartSecondInningsAtomicallyResult> {
+  return await db.transaction('rw', [db.matches, db.deliveries], async () => {
+    const latest = await db.matches.get(input.matchId);
+    if (!latest || !isMatchWritable(latest.status)) {
+      return { status: 'abandoned' as const };
+    }
+    if (latest.inningsMeta[2]) {
+      return { status: 'exists' as const };
+    }
+
+    const allLatest = await db.deliveries.where('matchId').equals(input.matchId).toArray();
+    const allOrdered = sortDeliveriesChronologically(allLatest);
+    const { inn1 } = computeAuthoritativeMatchInnings(latest, allOrdered, input.playerNameMap);
+
+    if (inn1.hasBlockingValidationErrors) {
+      const firstError = inn1.validationIssues?.find((i) => i.severity === 'error');
+      return {
+        status: 'validation-blocked' as const,
+        error:
+          firstError?.message ||
+          'Cannot start 2nd innings while 1st innings has blocking validation errors.',
+      };
+    }
+
+    const inn2Sides = getMatchSidesForInnings(latest, 2);
+    const nonStrikerId =
+      input.openerNonStrikerId && input.openerNonStrikerId !== input.openerStrikerId
+        ? input.openerNonStrikerId
+        : '';
+
+    const deliveryCountBeforeInn2 = countBowledDeliveries(allOrdered, isNonDeliveryMatchEvent);
+    const cpEnabled = isCommonPlayerEnabled(latest);
+
+    const eligibleBattingRoster = cpEnabled
+      ? getEligibleRosterForSideAtDeliveryCount(
+          latest,
+          inn2Sides.battingSide.id,
+          deliveryCountBeforeInn2
+        )
+      : inn2Sides.battingSide.playerIds;
+    const eligibleBowlingRoster = cpEnabled
+      ? getEligibleRosterForSideAtDeliveryCount(
+          latest,
+          inn2Sides.bowlingSide.id,
+          deliveryCountBeforeInn2
+        )
+      : inn2Sides.bowlingSide.playerIds;
+
+    if (cpEnabled) {
+      const batSet = new Set(eligibleBattingRoster);
+      const bowlSet = new Set(eligibleBowlingRoster);
+      if (!batSet.has(input.openerStrikerId)) {
+        return {
+          status: 'validation-blocked' as const,
+          error: `Opening striker "${input.openerStrikerId}" is not eligible for batting side "${inn2Sides.battingSide.id}".`,
+        };
+      }
+      if (nonStrikerId && !batSet.has(nonStrikerId)) {
+        return {
+          status: 'validation-blocked' as const,
+          error: `Opening non-striker "${nonStrikerId}" is not eligible for batting side "${inn2Sides.battingSide.id}".`,
+        };
+      }
+      if (!bowlSet.has(input.openingBowlerId)) {
+        return {
+          status: 'validation-blocked' as const,
+          error: `Opening bowler "${input.openingBowlerId}" is not eligible for bowling side "${inn2Sides.bowlingSide.id}".`,
+        };
+      }
+      if (
+        input.openingBowlerId === input.openerStrikerId ||
+        (nonStrikerId && input.openingBowlerId === nonStrikerId)
+      ) {
+        return {
+          status: 'validation-blocked' as const,
+          error: 'A player cannot open both batting and bowling on the first ball of the 2nd innings.',
+        };
+      }
+    }
+
+    const uniqueEligibleBattingCount = new Set(eligibleBattingRoster).size;
+    const maxWicketsAtStart = computeMaxWicketsFromConfig(
+      latest.config,
+      uniqueEligibleBattingCount
+    );
+    const target = inn1.totalRuns + 1;
+    const now = input.now ?? Date.now();
+
+    const updated: Match = {
+      ...latest,
+      status: 'live',
+      currentInningsNumber: 2,
+      inningsMeta: {
+        ...latest.inningsMeta,
+        2: {
+          inningsNumber: 2,
+          battingSideId: inn2Sides.battingSide.id,
+          bowlingSideId: inn2Sides.bowlingSide.id,
+          openerStrikerId: input.openerStrikerId,
+          openerNonStrikerId: nonStrikerId,
+          openingBowlerId: input.openingBowlerId,
+          maxWicketsAtStart,
+          target,
+          startedAt: now,
+        },
+      },
+      updatedAt: now,
+    };
+
+    await db.matches.put(updated);
+    const refreshed = await refreshMatchSummary(input.matchId);
+    return {
+      status: 'started' as const,
+      match: refreshed || updated,
+      maxWicketsAtStart,
+      target,
+    };
   });
 }

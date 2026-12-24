@@ -1,4 +1,5 @@
 import type {
+  BowlerReplacementReason,
   ComputedDelivery,
   DeliveryEvent,
   DismissalType,
@@ -335,10 +336,18 @@ export function clampEditRuns(raw: number | string, maxRuns = MAX_EDIT_RUNS): nu
   return clampWicketRuns(raw, maxRuns);
 }
 
+const VALID_BOWLER_REPLACEMENT_REASONS = new Set<string>([
+  'common-player-switch',
+  'sole-remaining-batter',
+  'injury',
+  'unable-to-continue',
+  'manual',
+]);
+
 /**
- * Strips computed/derived display properties (such as `isFreeHit`) and normalizes
- * zero/empty optional Phase 4C/4D fields so persisted DeliveryEvent records stay compact
- * and strictly pass backup v3 validation.
+ * Strips computed/derived display properties (such as `isFreeHit`), rejects
+ * empty/whitespace CP side strings, and normalizes zero/empty optional Phase 4C/4D
+ * fields so persisted DeliveryEvent records stay compact and strictly pass backup validation.
  */
 export function stripDerivedDeliveryFields(event: DeliveryEvent): DeliveryEvent {
   const { isFreeHit: _derivedFreeHit, ...raw } = event;
@@ -372,6 +381,18 @@ export function stripDerivedDeliveryFields(event: DeliveryEvent): DeliveryEvent 
   if (!clean.manualIncomingBatterId) {
     delete clean.manualIncomingBatterId;
     delete clean.manualIncomingBatterEnd;
+  }
+  if (typeof clean.battingSideId !== 'string' || clean.battingSideId.trim() === '') {
+    delete clean.battingSideId;
+  }
+  if (typeof clean.bowlingSideId !== 'string' || clean.bowlingSideId.trim() === '') {
+    delete clean.bowlingSideId;
+  }
+  if (
+    typeof clean.bowlerReplacementReason !== 'string' ||
+    !VALID_BOWLER_REPLACEMENT_REASONS.has(clean.bowlerReplacementReason)
+  ) {
+    delete clean.bowlerReplacementReason;
   }
   if (clean.wicket) {
     const w: WicketInfo = { ...clean.wicket };
@@ -556,6 +577,9 @@ export function buildRecordedDeliveryEvent(params: {
   extraRuns: number;
   wicket?: DeliveryEvent['wicket'];
   note?: string;
+  battingSideId?: string;
+  bowlingSideId?: string;
+  bowlerReplacementReason?: BowlerReplacementReason;
 }): DeliveryEvent {
   const canSwap = Boolean(params.isSwapped && params.effStrikerId && params.effNonStrikerId);
   const storedStrikerId = canSwap ? params.effNonStrikerId : params.effStrikerId;
@@ -586,6 +610,18 @@ export function buildRecordedDeliveryEvent(params: {
   if (params.manualIncomingBatterId) {
     event.manualIncomingBatterId = params.manualIncomingBatterId;
     event.manualIncomingBatterEnd = params.manualIncomingBatterEnd || 'striker';
+  }
+  if (typeof params.battingSideId === 'string' && params.battingSideId.trim() !== '') {
+    event.battingSideId = params.battingSideId;
+  }
+  if (typeof params.bowlingSideId === 'string' && params.bowlingSideId.trim() !== '') {
+    event.bowlingSideId = params.bowlingSideId;
+  }
+  if (
+    typeof params.bowlerReplacementReason === 'string' &&
+    VALID_BOWLER_REPLACEMENT_REASONS.has(params.bowlerReplacementReason)
+  ) {
+    event.bowlerReplacementReason = params.bowlerReplacementReason;
   }
   return event;
 }

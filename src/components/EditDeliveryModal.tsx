@@ -117,6 +117,11 @@ export const EditDeliveryModal: React.FC<EditDeliveryModalProps> = ({
       sides.battingSide,
       match.config,
       {
+        match,
+        priorDeliveries:
+          inningsNumber === 2
+            ? allDeliveries.filter((d) => d.inningsNumber === 1)
+            : undefined,
         playerNameMap,
         target: inningsNumber === 2 ? inn1TotalRuns + 1 : undefined,
         externalPenaltyRuns,
@@ -130,8 +135,9 @@ export const EditDeliveryModal: React.FC<EditDeliveryModalProps> = ({
     meta,
     normalizedCheck,
     oldInningsEvents,
+    allDeliveries,
     sides.battingSide,
-    match.config,
+    match,
     playerNameMap,
     inningsNumber,
     inn1TotalRuns,

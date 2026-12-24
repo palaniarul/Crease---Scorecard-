@@ -20,22 +20,23 @@ import type {
 import {
   computeInnings,
   DISMISSAL_LABELS,
-  generateId,
   getEffectiveMatchConfig,
   getExternalFieldingPenaltyRuns,
   getMatchSidesForInnings,
-  isDismissalAllowedByRules,
   isMatchRulesLocked,
+  isNonDeliveryMatchEvent,
   reconstructInningsDeliveries,
 } from '../engine/scoring';
+import { countBowledDeliveries } from '../engine/commonPlayer';
 import {
   db,
   getDatabaseErrorMessage,
-  getNextMatchDeliverySequence,
+  getMembershipEventsBeyondDeliveryCount,
+  recordDeliveryAtomically,
   refreshMatchSummary,
+  startSecondInningsAtomically,
 } from '../db/database';
 import {
-  buildRecordedDeliveryEvent,
   buildReopenDeclaredInningsMatch,
   buildSecondInningsRollbackResult,
   buildWicketDeliveryPayload,
@@ -102,7 +103,8 @@ export const LiveScoringView: React.FC<LiveScoringViewProps> = ({
         match.config,
         playerNameMap,
         undefined,
-        getExternalFieldingPenaltyRuns(deliveries, 1)
+        getExternalFieldingPenaltyRuns(deliveries, 1),
+        { match }
       ),
     [match, deliveries, inn1Sides.battingSide, playerNameMap]
   );
@@ -117,7 +119,8 @@ export const LiveScoringView: React.FC<LiveScoringViewProps> = ({
       match.config,
       playerNameMap,
       inn1.totalRuns + 1,
-      getExternalFieldingPenaltyRuns(deliveries, 2)
+      getExternalFieldingPenaltyRuns(deliveries, 2),
+      { match }
     );
   }, [match, deliveries, inn2Sides.battingSide, playerNameMap, inn1.totalRuns]);
 
@@ -322,66 +325,27 @@ export const LiveScoringView: React.FC<LiveScoringViewProps> = ({
       return 'blocked';
     }
 
+    const manualIncomingBatterId =
+      activeInnings.awaitingNewBatter && pendingBatterId ? pendingBatterId : undefined;
     const res = await runExclusiveWrite(async () => {
-      return await db.transaction('rw', [db.matches, db.deliveries], async () => {
-        const latest = await db.matches.get(match.id);
-        if (!latest || !isMatchWritable(latest.status)) {
-          return { status: 'abandoned' as const };
-        }
-        if (partial.extraType && !isExtraAllowedByRules(partial.extraType, latest.config)) {
-          return {
-            status: 'rule-blocked' as const,
-            error: `${partial.extraType.replace('-', ' ')} extras are disabled by this match's rules.`,
-          };
-        }
-        if (
-          partial.wicket &&
-          !isDismissalAllowedByRules(partial.wicket.dismissalType, latest.config)
-        ) {
-          return {
-            status: 'rule-blocked' as const,
-            error: `${DISMISSAL_LABELS[partial.wicket.dismissalType]} is disabled by this match's rules.`,
-          };
-        }
-        const existingCount = await db.deliveries
-          .where('matchId')
-          .equals(match.id)
-          .count();
-        const sequence = await getNextMatchDeliverySequence(match.id);
-        const now = Date.now();
-        const manualIncomingBatterId =
-          activeInnings.awaitingNewBatter && pendingBatterId ? pendingBatterId : undefined;
-        const event = buildRecordedDeliveryEvent({
-          id: generateId('d'),
-          matchId: match.id,
-          inningsNumber: activeInningsNumber,
-          sequence,
-          timestamp: now,
-          effStrikerId,
-          effNonStrikerId: effNonStrikerId || '',
-          effBowlerId,
-          isSwapped,
-          manualBowler: Boolean(pendingBowlerId),
-          manualIncomingBatterId,
-          manualIncomingBatterEnd: manualIncomingBatterId
-            ? activeInnings.awaitingBatterEnd || 'striker'
-            : undefined,
-          batRuns: partial.batRuns,
-          extraType: partial.extraType,
-          extraRuns: partial.extraRuns,
-          wicket: partial.wicket,
-          note: partial.note,
-        });
-        await db.deliveries.put(event);
-        if (existingCount === 0 && latest.config.rulesLockedAt === undefined) {
-          await db.matches.put({
-            ...latest,
-            config: { ...latest.config, rulesLockedAt: now },
-            updatedAt: now,
-          });
-        }
-        await refreshMatchSummary(match.id);
-        return { status: 'saved' as const };
+      return await recordDeliveryAtomically({
+        matchId: match.id,
+        expectedInningsNumber: activeInningsNumber,
+        strikerId: effStrikerId,
+        nonStrikerId: effNonStrikerId || '',
+        bowlerId: effBowlerId,
+        isSwapped,
+        manualBowler: Boolean(pendingBowlerId),
+        manualIncomingBatterId,
+        manualIncomingBatterEnd: manualIncomingBatterId
+          ? activeInnings.awaitingBatterEnd || 'striker'
+          : undefined,
+        batRuns: partial.batRuns,
+        extraType: partial.extraType,
+        extraRuns: partial.extraRuns,
+        wicket: partial.wicket,
+        note: partial.note,
+        playerNameMap,
       });
     }, 'Failed to save delivery. Please try again.');
 
@@ -390,7 +354,7 @@ export const LiveScoringView: React.FC<LiveScoringViewProps> = ({
       flashNotice('This match is abandoned and read-only.', 'error');
       return 'blocked';
     }
-    if (res.value.status === 'rule-blocked') {
+    if (res.value.status === 'rule-blocked' || res.value.status === 'validation-blocked') {
       flashNotice(res.value.error, 'error');
       return 'blocked';
     }
@@ -436,6 +400,11 @@ export const LiveScoringView: React.FC<LiveScoringViewProps> = ({
       sides.battingSide,
       match.config,
       {
+        match,
+        priorDeliveries:
+          raw.inningsNumber === 2
+            ? deliveries.filter((d) => d.inningsNumber === 1)
+            : undefined,
         playerNameMap,
         target: raw.inningsNumber === 2 ? inn1.totalRuns + 1 : undefined,
         externalPenaltyRuns: getExternalFieldingPenaltyRuns(deliveries, raw.inningsNumber),
@@ -491,10 +460,19 @@ export const LiveScoringView: React.FC<LiveScoringViewProps> = ({
 
         await db.deliveries.delete(last.id);
         const wasDeclared = Boolean(targetMeta?.declared);
-        const remainingCount = await db.deliveries
+        const remainingDeliveries = await db.deliveries
           .where('matchId')
           .equals(match.id)
-          .count();
+          .toArray();
+        const remainingCount = remainingDeliveries.length;
+        const remainingBowledCount = countBowledDeliveries(
+          remainingDeliveries,
+          isNonDeliveryMatchEvent
+        );
+        const crossedMembershipEvents = getMembershipEventsBeyondDeliveryCount(
+          latest,
+          remainingBowledCount
+        );
         let updatedMatch = latest;
         if (wasDeclared && targetMeta) {
           updatedMatch = {
@@ -512,7 +490,10 @@ export const LiveScoringView: React.FC<LiveScoringViewProps> = ({
           await db.matches.put(updatedMatch);
         }
         await refreshMatchSummary(match.id);
-        return wasDeclared ? ('undone-and-reopened' as const) : ('undone' as const);
+        return {
+          outcome: wasDeclared ? ('undone-and-reopened' as const) : ('undone' as const),
+          crossedMembershipCount: crossedMembershipEvents.length,
+        };
       });
     }, 'Failed to undo last ball. Please try again.');
 
@@ -532,7 +513,13 @@ export const LiveScoringView: React.FC<LiveScoringViewProps> = ({
     clearTransientCreaseState();
     if (res.value === 'reopened') {
       flashNotice('Innings declaration undone — innings reopened.');
-    } else if (res.value === 'undone-and-reopened') {
+    } else if (res.value.crossedMembershipCount > 0) {
+      flashNotice(
+        res.value.outcome === 'undone-and-reopened'
+          ? 'Last ball undone and innings reopened. Membership event(s) remain in history and are temporarily beyond the current delivery count.'
+          : 'Last ball undone. Membership event(s) remain in history and are temporarily beyond the current delivery count.'
+      );
+    } else if (res.value.outcome === 'undone-and-reopened') {
       flashNotice('Last ball undone and innings reopened.');
     } else {
       flashNotice('Last ball undone.');
@@ -841,38 +828,22 @@ export const LiveScoringView: React.FC<LiveScoringViewProps> = ({
     }
 
     const res = await runExclusiveWrite(async () => {
-      return await db.transaction('rw', [db.matches, db.deliveries], async () => {
-        const latest = await db.matches.get(match.id);
-        if (!latest || !isMatchWritable(latest.status)) return 'abandoned' as const;
-        if (latest.inningsMeta[2]) return 'exists' as const;
-        const updated: Match = {
-          ...latest,
-          status: 'live',
-          currentInningsNumber: 2,
-          inningsMeta: {
-            ...latest.inningsMeta,
-            2: {
-              inningsNumber: 2,
-              battingSideId: inn2Sides.battingSide.id,
-              bowlingSideId: inn2Sides.bowlingSide.id,
-              openerStrikerId: s2Striker,
-              openerNonStrikerId: s2NonStriker && s2NonStriker !== s2Striker ? s2NonStriker : '',
-              openingBowlerId: s2Bowler,
-              target: inn1.totalRuns + 1,
-              startedAt: Date.now(),
-            },
-          },
-          updatedAt: Date.now(),
-        };
-        await db.matches.put(updated);
-        await refreshMatchSummary(match.id);
-        return 'started' as const;
+      return await startSecondInningsAtomically({
+        matchId: match.id,
+        openerStrikerId: s2Striker,
+        openerNonStrikerId: s2NonStriker && s2NonStriker !== s2Striker ? s2NonStriker : '',
+        openingBowlerId: s2Bowler,
+        playerNameMap,
       });
     }, 'Failed to start 2nd innings. Please try again.');
 
     if (!res.ok) return;
-    if (res.value === 'abandoned') {
+    if (res.value.status === 'abandoned') {
       flashNotice('This match is abandoned and read-only.', 'error');
+      return;
+    }
+    if (res.value.status === 'validation-blocked') {
+      flashNotice(res.value.error, 'error');
       return;
     }
     clearTransientCreaseState();
@@ -1016,7 +987,8 @@ export const LiveScoringView: React.FC<LiveScoringViewProps> = ({
                 latest.config,
                 playerNameMap,
                 undefined,
-                getExternalFieldingPenaltyRuns(allLatest, 1)
+                getExternalFieldingPenaltyRuns(allLatest, 1),
+                { match: latest }
               ).totalRuns
             : 0;
 
@@ -1027,6 +999,11 @@ export const LiveScoringView: React.FC<LiveScoringViewProps> = ({
           sides.battingSide,
           latest.config,
           {
+            match: latest,
+            priorDeliveries:
+              ballToSave.inningsNumber === 2
+                ? allLatest.filter((d) => d.inningsNumber === 1)
+                : undefined,
             playerNameMap,
             target: ballToSave.inningsNumber === 2 ? inn1Total + 1 : undefined,
             externalPenaltyRuns: extPen,
@@ -1125,7 +1102,8 @@ export const LiveScoringView: React.FC<LiveScoringViewProps> = ({
                 latest.config,
                 playerNameMap,
                 undefined,
-                getExternalFieldingPenaltyRuns(allLatest, 1)
+                getExternalFieldingPenaltyRuns(allLatest, 1),
+                { match: latest }
               ).totalRuns
             : 0;
 
@@ -1136,6 +1114,11 @@ export const LiveScoringView: React.FC<LiveScoringViewProps> = ({
           sides.battingSide,
           latest.config,
           {
+            match: latest,
+            priorDeliveries:
+              target.inningsNumber === 2
+                ? allLatest.filter((d) => d.inningsNumber === 1)
+                : undefined,
             playerNameMap,
             target: target.inningsNumber === 2 ? inn1Total + 1 : undefined,
             externalPenaltyRuns: extPen,

@@ -54,7 +54,8 @@ export const ScorecardView: React.FC<ScorecardViewProps> = ({
         match.config,
         playerNameMap,
         undefined,
-        getExternalFieldingPenaltyRuns(deliveries, 1)
+        getExternalFieldingPenaltyRuns(deliveries, 1),
+        { match }
       ),
     [match, deliveries, inn1Sides.battingSide, playerNameMap]
   );
@@ -69,7 +70,8 @@ export const ScorecardView: React.FC<ScorecardViewProps> = ({
       match.config,
       playerNameMap,
       inn1.totalRuns + 1,
-      getExternalFieldingPenaltyRuns(deliveries, 2)
+      getExternalFieldingPenaltyRuns(deliveries, 2),
+      { match }
     );
   }, [match, deliveries, inn2Sides.battingSide, playerNameMap, inn1.totalRuns]);
 

@@ -2,6 +2,7 @@ import React, { useMemo, useState } from 'react';
 import { ArrowLeft, Check, Plus } from 'lucide-react';
 import type { Match, MatchConfig, MatchMode, MatchSide, Player, Team, TossDecision } from '../types/cricket';
 import { db, getDatabaseErrorMessage, refreshMatchSummary } from '../db/database';
+import { computeMaxWicketsFromConfig } from '../engine/commonPlayer';
 import { generateId } from '../engine/scoring';
 import {
   createDefaultMatchRulesConfig,
@@ -296,6 +297,9 @@ export const MatchSetupView: React.FC<MatchSetupViewProps> = ({
       const battingFirstSideId = battingFirstIsA ? sideA.id : sideB.id;
       const bowlingFirstSideId = battingFirstIsA ? sideB.id : sideA.id;
 
+      const uniqueBattingCount = new Set(battingFirstSide.playerIds).size;
+      const maxWicketsAtStart = computeMaxWicketsFromConfig(config, uniqueBattingCount);
+
       const match: Match = {
         id: matchId,
         title: title.trim() || `${sideA.shortCode} vs ${sideB.shortCode}`,
@@ -318,6 +322,7 @@ export const MatchSetupView: React.FC<MatchSetupViewProps> = ({
             openerStrikerId: strikerId,
             openerNonStrikerId: nonStrikerId && nonStrikerId !== strikerId ? nonStrikerId : '',
             openingBowlerId: bowlerId,
+            maxWicketsAtStart,
             startedAt: now,
           },
         },
