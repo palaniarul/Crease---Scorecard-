@@ -1,4 +1,4 @@
-import { Component, useEffect, useMemo, useState, type ErrorInfo, type ReactNode } from 'react';
+import { Component, useEffect, useMemo, useRef, useState, type ErrorInfo, type ReactNode } from 'react';
 import { useLiveQuery } from 'dexie-react-hooks';
 import {
   clearStorageIssue,
@@ -18,11 +18,18 @@ import type {
 } from './types/cricket';
 import {
   LAST_ROUTE_STORAGE_KEY,
-  formatRouteHash,
   parseRouteFromHash,
   resolveInitialRoute,
   serializeStoredRoute,
+  type RouteState,
 } from './utils/recovery';
+import {
+  isSameRoute,
+  planInitialHistory,
+  planRouteHistory,
+  type HistoryPlan,
+  type NavigationIntent,
+} from './utils/navigation';
 import { LayoutShell, type AppView } from './components/LayoutShell';
 import { DashboardView } from './components/DashboardView';
 import { PlayersView } from './components/PlayersView';
@@ -59,6 +66,30 @@ function safeWriteStoredRoute(view: AppView, matchId: string | null): void {
     window.localStorage.setItem(LAST_ROUTE_STORAGE_KEY, serializeStoredRoute(view, matchId));
   } catch {
     // Ignore storage quota or privacy-mode errors for route cache
+  }
+}
+
+function applyHistoryPlan(plan: HistoryPlan): boolean {
+  try {
+    switch (plan.type) {
+      case 'none':
+        return true;
+      case 'replace':
+        window.history.replaceState(plan.state, '', plan.hash);
+        return true;
+      case 'push':
+        window.history.pushState(plan.state, '', plan.hash);
+        return true;
+      case 'seed-and-push':
+        window.history.replaceState(plan.baseState, '', plan.baseHash);
+        window.history.pushState(plan.state, '', plan.hash);
+        return true;
+      case 'back':
+        window.history.back();
+        return true;
+    }
+  } catch {
+    return false;
   }
 }
 
@@ -113,9 +144,11 @@ class StorageErrorBoundary extends Component<{ children: ReactNode }, ErrorBound
 
 function AppContent() {
   const { theme, toggleTheme } = useTheme();
-  const [route, setRoute] = useState<{ view: AppView; matchId: string | null }>(() =>
+  const [route, setRoute] = useState<RouteState>(() =>
     resolveInitialRoute(window.location.hash, safeReadStoredRoute())
   );
+  const routeRef = useRef<RouteState>(route);
+  routeRef.current = route;
   const [selectedPlayer, setSelectedPlayer] = useState<Player | null>(null);
   const [storageIssue, setStorageIssue] = useState<StorageIssue | null>(null);
 
@@ -129,24 +162,36 @@ function AppContent() {
   }, []);
 
   useEffect(() => {
-    const nextHash = formatRouteHash(activeView, activeMatchId);
-    if (window.location.hash !== nextHash) {
-      try {
-        window.history.replaceState(null, '', nextHash);
-      } catch {
-        // Ignore history restrictions in sandboxed environments
-      }
-    }
-    safeWriteStoredRoute(activeView, activeMatchId);
-  }, [activeView, activeMatchId]);
+    const initialRoute = routeRef.current;
+    const plan = planInitialHistory(
+      initialRoute,
+      window.location.hash,
+      window.history.state
+    );
+    applyHistoryPlan(plan);
+    safeWriteStoredRoute(initialRoute.view, initialRoute.matchId);
+  }, []);
 
   useEffect(() => {
-    const onHashChange = () => {
-      const parsed = parseRouteFromHash(window.location.hash);
-      setRoute(parsed ?? { view: 'dashboard', matchId: null });
+    const syncFromBrowserHistory = () => {
+      const parsed = parseRouteFromHash(window.location.hash) ?? {
+        view: 'dashboard' as const,
+        matchId: null,
+      };
+      if (isSameRoute(routeRef.current, parsed)) {
+        return;
+      }
+      routeRef.current = parsed;
+      setRoute(parsed);
+      safeWriteStoredRoute(parsed.view, parsed.matchId);
+      window.scrollTo({ top: 0, behavior: 'auto' });
     };
-    window.addEventListener('hashchange', onHashChange);
-    return () => window.removeEventListener('hashchange', onHashChange);
+    window.addEventListener('popstate', syncFromBrowserHistory);
+    window.addEventListener('hashchange', syncFromBrowserHistory);
+    return () => {
+      window.removeEventListener('popstate', syncFromBrowserHistory);
+      window.removeEventListener('hashchange', syncFromBrowserHistory);
+    };
   }, []);
 
   const isMatchView = activeView === 'live' || activeView === 'scorecard';
@@ -207,22 +252,53 @@ function AppContent() {
   const activeMatchDeliveries = activeMatchDeliveriesQuery ?? EMPTY_DELIVERIES;
   const hasActiveMatch = useMemo(() => hasActiveMatches(matches), [matches]);
 
-  const openLiveMatch = (matchId: string) => {
-    setRoute({ view: 'live', matchId });
+  const navigateTo = (nextRoute: RouteState, intent: NavigationIntent = 'forward') => {
+    const currentRoute = routeRef.current;
+    if (isSameRoute(currentRoute, nextRoute)) {
+      window.scrollTo({ top: 0, behavior: 'auto' });
+      return;
+    }
+
+    let existingState: unknown = null;
+    try {
+      existingState = window.history.state;
+    } catch {
+      existingState = null;
+    }
+
+    const plan = planRouteHistory(currentRoute, nextRoute, intent, existingState);
+    if (plan.type === 'back') {
+      const backed = applyHistoryPlan(plan);
+      if (backed) {
+        return;
+      }
+    } else {
+      applyHistoryPlan(plan);
+    }
+
+    routeRef.current = nextRoute;
+    setRoute(nextRoute);
+    safeWriteStoredRoute(nextRoute.view, nextRoute.matchId);
     window.scrollTo({ top: 0, behavior: 'auto' });
+  };
+
+  const openLiveMatch = (matchId: string, intent: NavigationIntent = 'forward') => {
+    navigateTo({ view: 'live', matchId }, intent);
   };
 
   const openScorecard = (matchId: string) => {
-    setRoute({ view: 'scorecard', matchId });
-    window.scrollTo({ top: 0, behavior: 'auto' });
+    navigateTo({ view: 'scorecard', matchId }, 'forward');
   };
 
   const handleNavigate = (view: AppView) => {
-    setRoute((prev) => ({
+    const currentRoute = routeRef.current;
+    const nextRoute: RouteState = {
       view,
-      matchId: view === 'live' || view === 'scorecard' ? prev.matchId : null,
-    }));
-    window.scrollTo({ top: 0, behavior: 'auto' });
+      matchId: view === 'live' || view === 'scorecard' ? currentRoute.matchId : null,
+    };
+    const intent: NavigationIntent =
+      view === 'dashboard' ? 'back-to-dashboard' : 'forward';
+    navigateTo(nextRoute, intent);
   };
 
   return (
@@ -314,7 +390,7 @@ function AppContent() {
           teams={teams}
           players={players}
           onCancel={() => handleNavigate('dashboard')}
-          onMatchCreated={openLiveMatch}
+          onMatchCreated={(matchId) => openLiveMatch(matchId, 'replace')}
         />
       )}
 
