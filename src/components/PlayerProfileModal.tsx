@@ -1,18 +1,91 @@
-import React from 'react';
+import React, { useMemo } from 'react';
 import { X } from 'lucide-react';
-import type { Player, PlayerCareerStats } from '../types/cricket';
+import type {
+  ExcludedCareerMatch,
+  Match,
+  Player,
+  PlayerCareerStats,
+  PlayerTeamStats,
+} from '../types/cricket';
 
 interface PlayerProfileModalProps {
   player: Player | null;
   stats?: PlayerCareerStats;
+  teamStats?: Map<string, PlayerTeamStats>;
+  matches?: Match[];
+  excludedMatches?: ExcludedCareerMatch[];
   onClose: () => void;
 }
+
+interface TeamSideMeta {
+  isCasual: boolean;
+  latestDate?: string;
+  latestUpdatedAt: number;
+}
+
+const EMPTY_MATCHES: Match[] = [];
+const EMPTY_EXCLUDED_MATCHES: ExcludedCareerMatch[] = [];
 
 export const PlayerProfileModal: React.FC<PlayerProfileModalProps> = ({
   player,
   stats,
+  teamStats,
+  matches = EMPTY_MATCHES,
+  excludedMatches = EMPTY_EXCLUDED_MATCHES,
   onClose,
 }) => {
+  const teamRows = useMemo(() => {
+    if (!teamStats || teamStats.size === 0) return [];
+
+    const excludedIds = new Set(excludedMatches.map((em) => em.matchId));
+    const sideMetaMap = new Map<string, TeamSideMeta>();
+
+    for (const m of matches) {
+      if (excludedIds.has(m.id)) continue;
+      for (const side of [m.sideA, m.sideB]) {
+        const prev = sideMetaMap.get(side.id);
+        const isCasual = m.mode === 'casual';
+        if (!prev) {
+          sideMetaMap.set(side.id, {
+            isCasual,
+            latestDate: m.date || undefined,
+            latestUpdatedAt: m.updatedAt,
+          });
+          continue;
+        }
+        const prevDate = prev.latestDate || '';
+        const nextDate = m.date || '';
+        if (nextDate > prevDate || (nextDate === prevDate && m.updatedAt > prev.latestUpdatedAt)) {
+          sideMetaMap.set(side.id, {
+            isCasual: prev.isCasual || isCasual,
+            latestDate: m.date || prev.latestDate,
+            latestUpdatedAt: m.updatedAt,
+          });
+        } else if (isCasual && !prev.isCasual) {
+          sideMetaMap.set(side.id, { ...prev, isCasual: true });
+        }
+      }
+    }
+
+    return Array.from(teamStats.values())
+      .map((entry) => {
+        const meta = sideMetaMap.get(entry.sideId);
+        return {
+          entry,
+          isCasual: meta?.isCasual ?? false,
+          latestDate: meta?.latestDate,
+        };
+      })
+      .sort((a, b) => {
+        if (b.entry.matches !== a.entry.matches) return b.entry.matches - a.entry.matches;
+        if (b.entry.runs !== a.entry.runs) return b.entry.runs - a.entry.runs;
+        if (b.entry.wickets !== a.entry.wickets) return b.entry.wickets - a.entry.wickets;
+        const dateCmp = (b.latestDate || '').localeCompare(a.latestDate || '');
+        if (dateCmp !== 0) return dateCmp;
+        return a.entry.sideId.localeCompare(b.entry.sideId);
+      });
+  }, [teamStats, matches, excludedMatches]);
+
   if (!player) return null;
 
   return (
@@ -119,6 +192,91 @@ export const PlayerProfileModal: React.FC<PlayerProfileModalProps> = ({
                 ))}
               </div>
             </div>
+
+            {teamRows.length > 0 && (
+              <div>
+                <h3 className="text-xs font-semibold text-[#526059] dark:text-[#8FA098] mb-2.5">
+                  By Team / Side
+                </h3>
+                <div className="space-y-2.5">
+                  {teamRows.map(({ entry, isCasual, latestDate }) => {
+                    const dismissals = entry.dismissals ?? entry.inningsBatted - entry.notOuts;
+                    const batAvg = dismissals > 0 ? entry.average.toFixed(1) : '—';
+                    const hasFielding = entry.catches > 0 || entry.stumpings > 0 || entry.runOuts > 0;
+                    const teamLabel = entry.sideName || entry.sideShortCode || entry.sideId;
+                    return (
+                      <div
+                        key={entry.sideId}
+                        data-side-id={entry.sideId}
+                        className="rounded-xl bg-[#F4F6F5] dark:bg-[#0B110E] p-3 space-y-2"
+                      >
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="min-w-0">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span className="text-sm font-semibold text-[#111815] dark:text-[#F1F5F3] truncate">
+                                {teamLabel}
+                              </span>
+                              {isCasual && (
+                                <span className="inline-flex items-center px-1.5 py-0.5 rounded bg-[#E7ECE9] dark:bg-[#1D2B24] text-[10px] font-semibold text-[#526059] dark:text-[#8FA098]">
+                                  Casual
+                                </span>
+                              )}
+                            </div>
+                            {(isCasual || latestDate) && (
+                              <div className="text-[11px] text-[#526059] dark:text-[#8FA098] mt-0.5">
+                                {latestDate ? `Latest: ${latestDate}` : entry.sideShortCode || entry.sideId}
+                              </div>
+                            )}
+                          </div>
+                          <span className="font-mono-num text-xs font-semibold text-[#526059] dark:text-[#8FA098] shrink-0">
+                            {entry.matches} {entry.matches === 1 ? 'match' : 'matches'}
+                          </span>
+                        </div>
+
+                        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs">
+                          <div>
+                            <div className="text-[10px] text-[#526059] dark:text-[#8FA098]">Bat</div>
+                            <div className="font-mono-num font-semibold text-[#111815] dark:text-[#F1F5F3]">
+                              {entry.inningsBatted > 0
+                                ? `${entry.runs} (${entry.ballsFaced})`
+                                : '—'}
+                            </div>
+                          </div>
+                          <div>
+                            <div className="text-[10px] text-[#526059] dark:text-[#8FA098]">Avg / SR</div>
+                            <div className="font-mono-num font-semibold text-[#111815] dark:text-[#F1F5F3]">
+                              {entry.inningsBatted > 0
+                                ? `${batAvg} / ${entry.strikeRate.toFixed(1)}`
+                                : '—'}
+                            </div>
+                          </div>
+                          <div>
+                            <div className="text-[10px] text-[#526059] dark:text-[#8FA098]">Bowl</div>
+                            <div className="font-mono-num font-semibold text-[#111815] dark:text-[#F1F5F3]">
+                              {entry.inningsBowled > 0
+                                ? `${entry.wickets}/${entry.runsConceded} (${entry.hasMixedOversFormat ? `${entry.oversBowled} eq.` : entry.oversBowled})`
+                                : '—'}
+                            </div>
+                          </div>
+                          <div>
+                            <div className="text-[10px] text-[#526059] dark:text-[#8FA098]">Econ</div>
+                            <div className="font-mono-num font-semibold text-[#111815] dark:text-[#F1F5F3]">
+                              {entry.legalBallsBowled > 0 ? entry.economy.toFixed(2) : '—'}
+                            </div>
+                          </div>
+                        </div>
+
+                        {hasFielding && (
+                          <div className="text-[11px] font-mono-num text-[#526059] dark:text-[#8FA098] pt-1 border-t border-[#DFE4E1]/70 dark:border-[#23302A]">
+                            Ct {entry.catches} · St {entry.stumpings} · RO {entry.runOuts}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
           </div>
         )}
       </div>

@@ -6,7 +6,9 @@ import {
   computeInnings,
   getExternalFieldingPenaltyRuns,
   getMatchSidesForInnings,
+  isNonDeliveryMatchEvent,
 } from '../engine/scoring';
+import { formatPlayerDisplayName } from '../engine/commonPlayer';
 import {
   getDeduplicatedDidNotBat,
   getDeliveryDismissalDisplay,
@@ -43,6 +45,25 @@ export const ScorecardView: React.FC<ScorecardViewProps> = ({
     for (const p of players) rec[p.id] = p.shortName || p.name;
     return rec;
   }, [players]);
+
+  const priorBowledCountById = useMemo(() => {
+    const ordered = [...deliveries].sort(
+      (a, b) =>
+        a.inningsNumber - b.inningsNumber ||
+        a.sequence - b.sequence ||
+        a.timestamp - b.timestamp ||
+        a.id.localeCompare(b.id)
+    );
+    const map = new Map<string, number>();
+    let bowled = 0;
+    for (const d of ordered) {
+      map.set(d.id, bowled);
+      if (!isNonDeliveryMatchEvent(d)) {
+        bowled += 1;
+      }
+    }
+    return map;
+  }, [deliveries]);
 
   const inn1Sides = getMatchSidesForInnings(match, 1);
   const inn1 = useMemo(
@@ -254,7 +275,11 @@ export const ScorecardView: React.FC<ScorecardViewProps> = ({
                     <tr key={b.playerId}>
                       <td className="py-3 px-4 min-w-[160px]">
                         <div className="font-semibold text-[#111815] dark:text-[#F1F5F3]">
-                          {playerMap.get(b.playerId)?.name || 'Batter'}
+                          {formatPlayerDisplayName(
+                            playerMap.get(b.playerId)?.name || 'Batter',
+                            b.playerId,
+                            match
+                          )}
                           {!b.isOut && !b.isRetiredHurt ? '*' : ''}
                         </div>
                         <div className="text-[11px] text-[#526059] dark:text-[#8FA098] mt-0.5">
@@ -295,7 +320,12 @@ export const ScorecardView: React.FC<ScorecardViewProps> = ({
               </div>
               {didNotBat.length > 0 && (
                 <div className="pt-1 text-[#526059] dark:text-[#8FA098]">
-                  Did not bat: {didNotBat.map((id) => playerMap.get(id)?.shortName || id).join(', ')}
+                  Did not bat:{' '}
+                  {didNotBat
+                    .map((id) =>
+                      formatPlayerDisplayName(playerMap.get(id)?.shortName || id, id, match)
+                    )
+                    .join(', ')}
                 </div>
               )}
             </div>
@@ -322,7 +352,11 @@ export const ScorecardView: React.FC<ScorecardViewProps> = ({
                   {activeInn.bowlingStats.map((bw) => (
                     <tr key={bw.playerId}>
                       <td className="py-3 px-4 font-semibold min-w-[140px]">
-                        {playerMap.get(bw.playerId)?.name || 'Bowler'}
+                        {formatPlayerDisplayName(
+                          playerMap.get(bw.playerId)?.name || 'Bowler',
+                          bw.playerId,
+                          match
+                        )}
                       </td>
                       <td className="text-right py-3 px-2.5 font-mono-num">{bw.oversDisplay}</td>
                       <td className="text-right py-3 px-2.5 font-mono-num text-[#526059] dark:text-[#8FA098]">{bw.maidens}</td>
@@ -351,17 +385,33 @@ export const ScorecardView: React.FC<ScorecardViewProps> = ({
                 <p className="text-xs text-[#526059] dark:text-[#8FA098]">No wickets fallen.</p>
               ) : (
                 <div className="space-y-1.5 text-xs">
-                  {activeInn.fallOfWickets.map((f) => (
-                    <div key={f.wicketNumber} className="flex items-center justify-between py-1 border-b border-[#DFE4E1]/60 dark:border-[#23302A]/60 last:border-0">
-                      <span className="truncate pr-2">
-                        <span className="font-mono-num font-bold mr-1.5">{f.wicketNumber}-{f.runs}</span>
-                        {playerMap.get(f.playerId)?.shortName || 'Batter'}
-                      </span>
-                      <span className="font-mono-num text-[#526059] dark:text-[#8FA098] shrink-0">
-                        {f.oversDisplay} ov
-                      </span>
-                    </div>
-                  ))}
+                  {activeInn.fallOfWickets.map((f) => {
+                    const matchedDelivery = activeInn.deliveries.find(
+                      (d) =>
+                        d.event.wicket?.dismissedPlayerId === f.playerId &&
+                        d.scoreAfter.wickets === f.wicketNumber &&
+                        d.scoreAfter.runs === f.runs
+                    );
+                    const fowPriorCount = matchedDelivery
+                      ? priorBowledCountById.get(matchedDelivery.event.id)
+                      : undefined;
+                    return (
+                      <div key={f.wicketNumber} className="flex items-center justify-between py-1 border-b border-[#DFE4E1]/60 dark:border-[#23302A]/60 last:border-0">
+                        <span className="truncate pr-2">
+                          <span className="font-mono-num font-bold mr-1.5">{f.wicketNumber}-{f.runs}</span>
+                          {formatPlayerDisplayName(
+                            playerMap.get(f.playerId)?.shortName || 'Batter',
+                            f.playerId,
+                            match,
+                            fowPriorCount
+                          )}
+                        </span>
+                        <span className="font-mono-num text-[#526059] dark:text-[#8FA098] shrink-0">
+                          {f.oversDisplay} ov
+                        </span>
+                      </div>
+                    );
+                  })}
                 </div>
               )}
             </section>
@@ -375,7 +425,17 @@ export const ScorecardView: React.FC<ScorecardViewProps> = ({
                   {activeInn.partnerships.map((pt, i) => (
                     <div key={i} className="flex items-center justify-between py-1 border-b border-[#DFE4E1]/60 dark:border-[#23302A]/60 last:border-0">
                       <span className="truncate pr-2">
-                        {playerMap.get(pt.batter1Id)?.shortName || 'Batter'} &amp; {playerMap.get(pt.batter2Id)?.shortName || 'Batter'}
+                        {formatPlayerDisplayName(
+                          playerMap.get(pt.batter1Id)?.shortName || 'Batter',
+                          pt.batter1Id,
+                          match
+                        )}{' '}
+                        &amp;{' '}
+                        {formatPlayerDisplayName(
+                          playerMap.get(pt.batter2Id)?.shortName || 'Batter',
+                          pt.batter2Id,
+                          match
+                        )}
                         {pt.endedReason === 'retired-hurt' && (
                           <span className="ml-1.5 text-[10px] text-[#B45309] dark:text-[#F59E0B] font-medium">
                             (ret. hurt)
@@ -446,7 +506,23 @@ export const ScorecardView: React.FC<ScorecardViewProps> = ({
               <div key={ov.overNumber} className="p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                 <div>
                   <div className="text-sm font-semibold">
-                    Over {ov.overNumber} · {getOverBowlerNames(ov, (id) => playerMap.get(id)?.name || 'Bowler')}
+                    Over {ov.overNumber} ·{' '}
+                    {getOverBowlerNames(ov, (id) => {
+                      let maxPrior: number | undefined;
+                      for (const b of ov.balls) {
+                        if (b.event.bowlerId !== id) continue;
+                        const prior = priorBowledCountById.get(b.event.id);
+                        if (prior !== undefined && (maxPrior === undefined || prior > maxPrior)) {
+                          maxPrior = prior;
+                        }
+                      }
+                      return formatPlayerDisplayName(
+                        playerMap.get(id)?.name || 'Bowler',
+                        id,
+                        match,
+                        maxPrior
+                      );
+                    })}
                     {ov.isMaiden ? ' · Maiden' : ''}
                   </div>
                   <div className="text-xs text-[#526059] dark:text-[#8FA098] font-mono-num mt-0.5">
@@ -505,7 +581,20 @@ export const ScorecardView: React.FC<ScorecardViewProps> = ({
                   </span>
                   <div className="min-w-0 truncate text-xs md:text-sm">
                     <span className="font-medium">
-                      {playerNameMap[d.event.bowlerId] || 'Bowler'} to {playerNameMap[d.event.strikerId] || 'Batter'}
+                      {(() => {
+                        const priorCount = priorBowledCountById.get(d.event.id);
+                        return `${formatPlayerDisplayName(
+                          playerNameMap[d.event.bowlerId] || 'Bowler',
+                          d.event.bowlerId,
+                          match,
+                          priorCount
+                        )} to ${formatPlayerDisplayName(
+                          playerNameMap[d.event.strikerId] || 'Batter',
+                          d.event.strikerId,
+                          match,
+                          priorCount
+                        )}`;
+                      })()}
                     </span>
                     {(() => {
                       const display = getDeliveryDismissalDisplay(d);

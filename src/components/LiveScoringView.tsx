@@ -27,7 +27,7 @@ import {
   isNonDeliveryMatchEvent,
   reconstructInningsDeliveries,
 } from '../engine/scoring';
-import { countBowledDeliveries } from '../engine/commonPlayer';
+import { countBowledDeliveries, formatPlayerDisplayName } from '../engine/commonPlayer';
 import {
   db,
   getDatabaseErrorMessage,
@@ -184,6 +184,28 @@ export const LiveScoringView: React.FC<LiveScoringViewProps> = ({
     [match.config, activeInnings.nextBallIsFreeHit]
   );
   const maxSquadCount = Math.max(match.sideA.playerIds.length, match.sideB.playerIds.length, 1);
+
+  const { currentBowledCount, priorBowledCountById } = useMemo(() => {
+    const ordered = [...deliveries].sort(
+      (a, b) =>
+        a.inningsNumber - b.inningsNumber ||
+        a.sequence - b.sequence ||
+        a.timestamp - b.timestamp ||
+        a.id.localeCompare(b.id)
+    );
+    const map = new Map<string, number>();
+    let bowled = 0;
+    for (const d of ordered) {
+      map.set(d.id, bowled);
+      if (!isNonDeliveryMatchEvent(d)) {
+        bowled += 1;
+      }
+    }
+    return {
+      currentBowledCount: countBowledDeliveries(ordered, isNonDeliveryMatchEvent),
+      priorBowledCountById: map,
+    };
+  }, [deliveries]);
 
   const isAbandoned = !isMatchWritable(match.status);
   const hasSecondInnings = Boolean(match.inningsMeta[2]);
@@ -1381,7 +1403,14 @@ export const LiveScoringView: React.FC<LiveScoringViewProps> = ({
                 <div className="min-w-0">
                   <div className="flex items-center gap-1.5">
                     <span className="text-sm font-bold text-[#111815] dark:text-[#F1F5F3] truncate">
-                      {effStrikerId ? playerMap.get(effStrikerId)?.name || 'Batter' : 'Select Batter'}
+                      {effStrikerId
+                        ? formatPlayerDisplayName(
+                            playerMap.get(effStrikerId)?.name || 'Batter',
+                            effStrikerId,
+                            match,
+                            currentBowledCount
+                          )
+                        : 'Select Batter'}
                     </span>
                     <span className="text-xs font-bold text-[#0E6B47] dark:text-[#22A06B]">*</span>
                   </div>
@@ -1405,7 +1434,14 @@ export const LiveScoringView: React.FC<LiveScoringViewProps> = ({
                 <div className="px-4 py-3 flex items-center justify-between gap-3">
                   <div className="min-w-0">
                     <div className="text-sm font-medium text-[#111815] dark:text-[#F1F5F3] truncate">
-                      {effNonStrikerId ? playerMap.get(effNonStrikerId)?.name || 'Batter' : 'Waiting for batter'}
+                      {effNonStrikerId
+                        ? formatPlayerDisplayName(
+                            playerMap.get(effNonStrikerId)?.name || 'Batter',
+                            effNonStrikerId,
+                            match,
+                            currentBowledCount
+                          )
+                        : 'Waiting for batter'}
                     </div>
                     <div className="text-[11px] text-[#526059] dark:text-[#8FA098]">Non-striker</div>
                   </div>
@@ -1435,7 +1471,14 @@ export const LiveScoringView: React.FC<LiveScoringViewProps> = ({
                     }}
                     className="text-sm font-semibold text-[#111815] dark:text-[#F1F5F3] hover:text-[#0E6B47] dark:hover:text-[#22A06B] truncate text-left disabled:hover:text-[#111815] dark:disabled:hover:text-[#F1F5F3] disabled:cursor-default"
                   >
-                    {effBowlerId ? playerMap.get(effBowlerId)?.name || 'Bowler' : 'Select Bowler'}
+                    {effBowlerId
+                      ? formatPlayerDisplayName(
+                          playerMap.get(effBowlerId)?.name || 'Bowler',
+                          effBowlerId,
+                          match,
+                          currentBowledCount
+                        )
+                      : 'Select Bowler'}
                   </button>
                 </div>
                 <div className="font-mono-num text-right shrink-0">
@@ -1529,7 +1572,20 @@ export const LiveScoringView: React.FC<LiveScoringViewProps> = ({
                         {d.badgeLabel}
                       </span>
                       <span className="truncate text-[#111815] dark:text-[#F1F5F3]">
-                        {playerNameMap[d.event.bowlerId] || 'Bowler'} to {playerNameMap[d.event.strikerId] || 'Batter'}
+                        {(() => {
+                          const priorCount = priorBowledCountById.get(d.event.id);
+                          return `${formatPlayerDisplayName(
+                            playerNameMap[d.event.bowlerId] || 'Bowler',
+                            d.event.bowlerId,
+                            match,
+                            priorCount
+                          )} to ${formatPlayerDisplayName(
+                            playerNameMap[d.event.strikerId] || 'Batter',
+                            d.event.strikerId,
+                            match,
+                            priorCount
+                          )}`;
+                        })()}
                         {(() => {
                           const display = getDeliveryDismissalDisplay(d);
                           if (!display.label) return null;

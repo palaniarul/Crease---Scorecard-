@@ -1,18 +1,28 @@
 import React, { useMemo, useState } from 'react';
-import type { Match, Player, PlayerCareerStats } from '../types/cricket';
+import { AlertTriangle, ChevronDown, ChevronUp } from 'lucide-react';
+import type {
+  ExcludedCareerMatch,
+  Match,
+  Player,
+  PlayerCareerStats,
+} from '../types/cricket';
 
 interface HistoryStatsViewProps {
   matches: Match[];
   players: Player[];
   careerStats: Map<string, PlayerCareerStats>;
+  excludedMatches?: ExcludedCareerMatch[];
   onViewScorecard: (matchId: string) => void;
   onSelectPlayer: (player: Player) => void;
 }
+
+const EMPTY_EXCLUDED_MATCHES: ExcludedCareerMatch[] = [];
 
 export const HistoryStatsView: React.FC<HistoryStatsViewProps> = ({
   matches,
   players,
   careerStats,
+  excludedMatches = EMPTY_EXCLUDED_MATCHES,
   onViewScorecard,
   onSelectPlayer,
 }) => {
@@ -20,6 +30,12 @@ export const HistoryStatsView: React.FC<HistoryStatsViewProps> = ({
   const [statusFilter, setStatusFilter] = useState<'all' | 'completed' | 'live' | 'casual'>('all');
   const [batSort, setBatSort] = useState<'runs' | 'average' | 'strikeRate'>('runs');
   const [bowlSort, setBowlSort] = useState<'wickets' | 'economy' | 'average'>('wickets');
+  const [diagnosticsOpen, setDiagnosticsOpen] = useState(true);
+
+  const excludedMatchIds = useMemo(
+    () => new Set(excludedMatches.map((m) => m.matchId)),
+    [excludedMatches]
+  );
 
   const filteredMatches = useMemo(() => {
     return [...matches]
@@ -106,6 +122,102 @@ export const HistoryStatsView: React.FC<HistoryStatsViewProps> = ({
         </div>
       </div>
 
+      {excludedMatches.length > 0 && (
+        <section
+          role="status"
+          aria-label="Excluded matches diagnostics"
+          className="rounded-2xl border border-[#B45309]/35 bg-[#B45309]/8 dark:bg-[#F59E0B]/10 dark:border-[#F59E0B]/30 overflow-hidden"
+        >
+          <button
+            type="button"
+            onClick={() => setDiagnosticsOpen((prev) => !prev)}
+            aria-expanded={diagnosticsOpen}
+            className="w-full px-4 py-3 flex items-center justify-between gap-3 text-left"
+          >
+            <div className="flex items-start sm:items-center gap-2.5 min-w-0">
+              <AlertTriangle className="w-4 h-4 text-[#B45309] dark:text-[#FBBF24] shrink-0 mt-0.5 sm:mt-0" />
+              <div className="min-w-0">
+                <div className="text-xs font-semibold text-[#92400E] dark:text-[#FDE68A]">
+                  {excludedMatches.length === 1
+                    ? '1 match excluded from career stats'
+                    : `${excludedMatches.length} matches excluded from career stats`}
+                </div>
+                <p className="text-[11px] text-[#92400E]/85 dark:text-[#FDE68A]/80 mt-0.5">
+                  Saved match records remain unchanged in Match History.
+                </p>
+              </div>
+            </div>
+            <span className="text-[#92400E] dark:text-[#FDE68A] shrink-0">
+              {diagnosticsOpen ? (
+                <ChevronUp className="w-4 h-4" />
+              ) : (
+                <ChevronDown className="w-4 h-4" />
+              )}
+            </span>
+          </button>
+
+          {diagnosticsOpen && (
+            <div className="border-t border-[#B45309]/25 dark:border-[#F59E0B]/20 divide-y divide-[#B45309]/20 dark:divide-[#F59E0B]/15">
+              {excludedMatches.map((em) => {
+                const inningsLabel =
+                  em.inningsNumbers.length > 0
+                    ? `Innings ${em.inningsNumbers.join(' & ')}`
+                    : 'Innings unavailable';
+                return (
+                  <div
+                    key={em.matchId}
+                    className="px-4 py-3 flex flex-col sm:flex-row sm:items-start justify-between gap-2.5 text-xs"
+                  >
+                    <div className="min-w-0 space-y-1">
+                      <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[#78350F] dark:text-[#FEF3C7]">
+                        <span className="font-semibold">{em.title || em.matchId}</span>
+                        {em.date && (
+                          <span className="text-[#92400E]/80 dark:text-[#FDE68A]/80">
+                            {em.date}
+                          </span>
+                        )}
+                        <span className="text-[#92400E]/80 dark:text-[#FDE68A]/80">
+                          · {inningsLabel}
+                        </span>
+                      </div>
+
+                      {em.reasons.length > 0 && (
+                        <ul className="space-y-0.5 text-[#92400E] dark:text-[#FDE68A]/90">
+                          {em.reasons.map((reason, idx) => (
+                            <li key={`${em.matchId}-r-${idx}`}>{reason}</li>
+                          ))}
+                        </ul>
+                      )}
+
+                      {em.issueCodes.length > 0 && (
+                        <div className="flex flex-wrap gap-1.5 pt-0.5">
+                          {em.issueCodes.map((code) => (
+                            <span
+                              key={`${em.matchId}-c-${code}`}
+                              className="inline-flex items-center px-1.5 py-0.5 rounded bg-[#B45309]/12 dark:bg-[#F59E0B]/15 font-mono-num text-[10px] font-medium text-[#78350F] dark:text-[#FDE68A]"
+                            >
+                              {code}
+                            </span>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={() => onViewScorecard(em.matchId)}
+                      className="min-h-[34px] px-3 rounded-lg border border-[#B45309]/35 dark:border-[#F59E0B]/35 text-[11px] font-semibold text-[#78350F] dark:text-[#FDE68A] hover:bg-[#B45309]/10 dark:hover:bg-[#F59E0B]/15 shrink-0 whitespace-nowrap"
+                    >
+                      View scorecard
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </section>
+      )}
+
       {tab === 'history' && (
         <div className="space-y-4">
           <div className="flex items-center gap-1 p-1 rounded-xl bg-[#E7ECE9] dark:bg-[#18221D] w-fit">
@@ -141,6 +253,11 @@ export const HistoryStatsView: React.FC<HistoryStatsViewProps> = ({
                   <div className="min-w-0">
                     <div className="text-xs text-[#526059] dark:text-[#8FA098]">
                       <span className="font-semibold text-[#111815] dark:text-[#F1F5F3]">{m.title}</span> · {m.date} · {m.config.oversPerInnings} ov · {m.mode === 'casual' ? 'Casual' : 'Team'}
+                      {excludedMatchIds.has(m.id) && (
+                        <span className="ml-2 inline-flex items-center px-1.5 py-0.5 rounded bg-[#B45309]/12 dark:bg-[#F59E0B]/15 text-[10px] font-semibold text-[#92400E] dark:text-[#FDE68A]">
+                          Excluded from stats
+                        </span>
+                      )}
                     </div>
                     <div className="mt-1 text-sm font-mono-num text-[#111815] dark:text-[#F1F5F3]">
                       {m.summary?.innings1 ? `${m.summary.innings1.shortCode} ${m.summary.innings1.runs}/${m.summary.innings1.wickets}` : m.sideA.shortCode}

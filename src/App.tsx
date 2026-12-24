@@ -7,9 +7,15 @@ import {
   subscribeStorageIssue,
   type StorageIssue,
 } from './db/database';
-import { computeAllPlayerCareerStats } from './engine/scoring';
+import { computeAllPlayerCareerStatsWithDiagnostics } from './engine/scoring';
 import { useTheme } from './hooks/useTheme';
-import type { DeliveryEvent, Match, Player, Team } from './types/cricket';
+import type {
+  CareerStatsWithDiagnosticsResult,
+  DeliveryEvent,
+  Match,
+  Player,
+  Team,
+} from './types/cricket';
 import {
   LAST_ROUTE_STORAGE_KEY,
   formatRouteHash,
@@ -34,6 +40,11 @@ const EMPTY_PLAYERS: Player[] = [];
 const EMPTY_TEAMS: Team[] = [];
 const EMPTY_MATCHES: Match[] = [];
 const EMPTY_DELIVERIES: DeliveryEvent[] = [];
+const EMPTY_CAREER_DIAGNOSTICS: CareerStatsWithDiagnosticsResult = {
+  stats: new Map(),
+  teamStats: new Map(),
+  excludedMatches: [],
+};
 
 function safeReadStoredRoute(): string | null {
   try {
@@ -180,11 +191,11 @@ function AppContent() {
     return rec;
   }, [players]);
 
-  const careerStats = useMemo(
+  const careerDiagnostics = useMemo(
     () =>
       needsAllDeliveries
-        ? computeAllPlayerCareerStats(matches, allDeliveries, playerNameMap)
-        : new Map(),
+        ? computeAllPlayerCareerStatsWithDiagnostics(matches, allDeliveries, playerNameMap)
+        : EMPTY_CAREER_DIAGNOSTICS,
     [needsAllDeliveries, matches, allDeliveries, playerNameMap]
   );
 
@@ -289,7 +300,7 @@ function AppContent() {
       {activeView === 'players' && (
         <PlayersView
           players={players}
-          careerStats={careerStats}
+          careerStats={careerDiagnostics.stats}
           onSelectPlayer={setSelectedPlayer}
         />
       )}
@@ -331,7 +342,8 @@ function AppContent() {
         <HistoryStatsView
           matches={matches}
           players={players}
-          careerStats={careerStats}
+          careerStats={careerDiagnostics.stats}
+          excludedMatches={careerDiagnostics.excludedMatches}
           onViewScorecard={openScorecard}
           onSelectPlayer={setSelectedPlayer}
         />
@@ -352,7 +364,10 @@ function AppContent() {
 
       <PlayerProfileModal
         player={selectedPlayer}
-        stats={selectedPlayer ? careerStats.get(selectedPlayer.id) : undefined}
+        stats={selectedPlayer ? careerDiagnostics.stats.get(selectedPlayer.id) : undefined}
+        teamStats={selectedPlayer ? careerDiagnostics.teamStats.get(selectedPlayer.id) : undefined}
+        matches={matches}
+        excludedMatches={careerDiagnostics.excludedMatches}
         onClose={() => setSelectedPlayer(null)}
       />
     </LayoutShell>
