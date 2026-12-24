@@ -7,10 +7,30 @@ import {VitePWA} from 'vite-plugin-pwa';
 
 export default defineConfig(({mode}) => {
   const env = loadEnv(mode, process.cwd(), '');
-  const enablePwaDev = env.VITE_PWA_DEV === 'true' || process.env.VITE_PWA_DEV === 'true';
+  const hmrDisabled = process.env.DISABLE_HMR === 'true';
+  const enablePwaDev =
+    !hmrDisabled &&
+    (env.VITE_PWA_DEV === 'true' || process.env.VITE_PWA_DEV === 'true');
 
   return {
     plugins: [
+      {
+        name: 'safe-pwa-dev-entry',
+        apply: 'serve',
+        enforce: 'pre',
+        resolveId(id) {
+          if (!enablePwaDev && id === '/@vite-plugin-pwa/pwa-entry-point-loaded') {
+            return '\0safe-pwa-dev-entry';
+          }
+          return null;
+        },
+        load(id) {
+          if (id === '\0safe-pwa-dev-entry') {
+            return 'export default function registerDevSW() {}';
+          }
+          return null;
+        },
+      },
       react(),
       tailwindcss(),
       VitePWA({
