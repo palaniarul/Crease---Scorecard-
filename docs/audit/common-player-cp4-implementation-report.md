@@ -18,7 +18,8 @@
 | `src/components/EditDeliveryModal.tsx` | Modified | `b2b334713d8359cc5e1cf1a89752790d8ed7c042` | 37,203 |
 | `src/components/MatchSetupView.tsx` | Modified | `7ab0e45f822c309d4ffe7e60292a8a8e2ed98418` | 36,987 |
 | `src/components/ScorecardView.tsx` | Modified | `a1da4f26b306c1a3ace510dcd7d60c0f4eb03f6d` | 25,692 |
-| `tests/common-player-cp4.test.ts` | Created | `ed8cfe4704b7f1be57faeb247299752a9bbe21aa` | 35,766 |
+| `package.json` | Modified (`devDependencies` only: `fake-indexeddb@^6.2.9`) | `b553006445e6d07bb9f2f442b895ea566aac17e6` | 1,031 |
+| `tests/common-player-cp4.test.ts` | Created (rewritten on real Dexie + `fake-indexeddb/auto`) | `0363daa28cecac7c0934c44d8cc9d90166f59ffa` | 33,301 |
 | `docs/audit/common-player-cp4-implementation-report.md` | Created | *(this report)* | — |
 
 ### Verified Unchanged Out-of-Scope Files
@@ -56,12 +57,19 @@
 
 ## 3. Verification Results
 
-Note on test harness: `fake-indexeddb` is not listed in `package.json`. To avoid adding unrequested dependencies or modifying `package.json`, `tests/common-player-cp4.test.ts` uses an in-memory snapshot-rollback Dexie transaction harness mirroring `db.transaction('rw', ...)` rollback semantics (matching the existing `db` stubbing pattern in `tests/common-player-cp3.test.ts`).
+### Actual Dexie / IndexedDB Transaction Verification Method
+- Inspected Node.js runtime (`globalThis.indexedDB === undefined`) and installed packages (only `dexie`, `dexie-react-hooks`, and `idb` were present — no IndexedDB implementation existed).
+- Added **`fake-indexeddb` (`^6.2.9`)** strictly under `devDependencies` in `package.json` (production `dependencies` untouched).
+- `tests/common-player-cp4.test.ts` imports `'fake-indexeddb/auto'` first and executes `recordDeliveryAtomically`, `applyMembershipChangeAtomically`, and `startSecondInningsAtomically` directly against the real `CreaseDatabase` (Dexie v2) instance and genuine IndexedDB `IDBTransaction` objects — **zero mocked `db.transaction`, zero snapshot-rollback simulation**.
+- Mid-transaction abort tests inject a single-shot rejection on the N-th `db.matches.put` **after** earlier writes (`db.deliveries.put` or `db.matches.put`) already succeeded inside the open `rw` transaction, letting Dexie abort the real `IDBTransaction` and verifying IndexedDB rolled back all prior writes:
+  - Test #5 verifies real IDB abort rolls back already-written delivery (and `rulesLockedAt` when failing on `refreshMatchSummary`).
+  - Test #11 verifies combined forced-replacement/membership batches (`promote-common` + `deactivate-side`) cannot leave one half committed either on validation failure **or** on real IDB abort after the first `db.matches.put`.
+- Zero transaction defects were exposed in the CP-4 production implementation; no production source edits were needed.
 
 | Check | Result |
 | --- | --- |
-| **Initial `tsc --noEmit`** | Failed (4 `TS2353` errors: used `priorInningsEvents` instead of `ReconstructInningsOptions.priorDeliveries`) — fixed cleanly in `EditDeliveryModal.tsx`, `LiveScoringView.tsx`, and test #14 |
-| **CP-4 suite (`npx tsx --test tests/common-player-cp4.test.ts`)** | **PASS — 15/15 tests (4 suites, 0 failed)** |
+| **Initial `tsc --noEmit` (prior run)** | Failed (4 `TS2353` errors: `priorInningsEvents` → `priorDeliveries`) — fixed cleanly |
+| **CP-4 suite (`npx tsx --test tests/common-player-cp4.test.ts`)** | **PASS — 15/15 tests (4 suites, 0 failed)** on real Dexie v2 + `fake-indexeddb` |
 | **Complete test suite (`npx tsx --test tests/*.test.ts`)** | **PASS — 271/271 tests (74 suites, 0 failed)** |
 | **TypeScript check (`npm run lint` / `tsc --noEmit`)** | **PASS — 0 errors** |
 | **Production Vite build (`compile_applet` / `vite build`)** | **PASS — succeeded** |
@@ -71,24 +79,22 @@ Note on test harness: `fake-indexeddb` is not listed in `package.json`. To avoid
 ## 4. Remaining Limitations & Scope Boundaries
 
 - **CP-5 deferred items:** Scorer-facing membership-management UI controls, dynamic timeline-filtered roster pickers, `bowlerReplacementReason` UI picker, and career-statistics diagnostic displays remain intentionally out of scope for CP-4.
-- **No `fake-indexeddb` package installed:** Transactional rollback was verified using a snapshot-rollback in-memory Dexie harness rather than browser IndexedDB / `fake-indexeddb`.
-- **No migration, deployment, commit, or push performed:** This workspace has no `.git` metadata, `gh` CLI, or Git push credentials. Remote `main` remains at `a3e3299a6863a926c1cda0cd3f8dddbf13dc546c` until synchronized via the AI Studio GitHub panel.
+- **`fake-indexeddb` vs. browser engines:** While `fake-indexeddb` implements the IndexedDB specification including genuine `IDBTransaction` commit/abort semantics, it runs in Node.js rather than Chromium/Safari/Firefox native IndexedDB (browser quota pressure and multi-tab `versionchange` remain outside Node unit tests).
+- **No migration, deployment, commit, or push performed:** CP-4 remains pending owner acceptance; this workspace also has no `.git` metadata, `gh` CLI, or push credentials. Remote `main` remains at `a3e3299a6863a926c1cda0cd3f8dddbf13dc546c`.
 
 ---
 
-## 5. GitHub Synchronization Instructions (Manual via AI Studio Panel)
+## 5. GitHub Synchronization Instructions (Manual — After Owner Acceptance)
 
-Because authenticated shell Git operations are unavailable in this workspace:
-1. Open the **GitHub** panel in AI Studio for `https://github.com/palaniarul/Crease---Scorecard-`.
-2. Confirm branch **`main`** (currently at `a3e3299a6863a926c1cda0cd3f8dddbf13dc546c`).
-3. Review the staged diff and verify **only** these 8 files are included:
-   - `src/db/database.ts`
-   - `src/utils/scoringUi.ts`
-   - `src/components/LiveScoringView.tsx`
-   - `src/components/EditDeliveryModal.tsx`
-   - `src/components/MatchSetupView.tsx`
-   - `src/components/ScorecardView.tsx`
-   - `tests/common-player-cp4.test.ts`
-   - `docs/audit/common-player-cp4-implementation-report.md`
-4. Commit with message: `feat(cp4): transactional runtime integration for common player scoring` and push to `main`.
-5. Confirm remote `main` advances from `a3e3299a6863a926c1cda0cd3f8dddbf13dc546c` to the new commit SHA.
+Do **not** commit or push until owner accepts CP-4. Once accepted, stage **only** these 9 files in the AI Studio GitHub panel for `https://github.com/palaniarul/Crease---Scorecard-` (`main`, currently at `a3e3299a6863a926c1cda0cd3f8dddbf13dc546c`):
+- `src/db/database.ts`
+- `src/utils/scoringUi.ts`
+- `src/components/LiveScoringView.tsx`
+- `src/components/EditDeliveryModal.tsx`
+- `src/components/MatchSetupView.tsx`
+- `src/components/ScorecardView.tsx`
+- `package.json` (`devDependencies` only: `fake-indexeddb@^6.2.9`)
+- `tests/common-player-cp4.test.ts`
+- `docs/audit/common-player-cp4-implementation-report.md`
+
+Commit with message: `feat(cp4): transactional runtime integration for common player scoring` and push to `main`.
