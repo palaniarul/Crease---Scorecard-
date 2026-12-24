@@ -98,6 +98,32 @@ export function getUnfinishedOverBowlerIdForUi(innings: {
     : null;
 }
 
+export function getAllowedMidOverBowlerReplacementReasons(params: {
+  cpEnabled: boolean;
+  awaitingNewBowler: boolean;
+  currentOverBalls: readonly unknown[];
+  currentBowlerId: string | null | undefined;
+  strikerId?: string | null;
+  nonStrikerId?: string | null;
+}): ReadonlyArray<{
+  value: ForcedBowlerReplacementReason;
+  label: string;
+}> {
+  if (!params.cpEnabled) return [];
+  const unfinishedBowlerId = getUnfinishedOverBowlerIdForUi(params);
+  if (!unfinishedBowlerId) return [];
+  const departingBowlerEnteredBatting =
+    params.strikerId === unfinishedBowlerId || params.nonStrikerId === unfinishedBowlerId;
+  if (departingBowlerEnteredBatting) {
+    return FORCED_BOWLER_REPLACEMENT_OPTIONS.filter(
+      (opt) => opt.value === 'sole-remaining-batter'
+    );
+  }
+  return FORCED_BOWLER_REPLACEMENT_OPTIONS.filter(
+    (opt) => opt.value === 'injury' || opt.value === 'unable-to-continue'
+  );
+}
+
 export function isForcedMidOverBowlerReplacementRequired(params: {
   cpEnabled: boolean;
   awaitingNewBowler: boolean;
@@ -106,12 +132,7 @@ export function isForcedMidOverBowlerReplacementRequired(params: {
   strikerId?: string | null;
   nonStrikerId?: string | null;
 }): boolean {
-  if (!params.cpEnabled) return false;
-  const unfinishedBowlerId = getUnfinishedOverBowlerIdForUi(params);
-  if (!unfinishedBowlerId) return false;
-  return (
-    params.strikerId === unfinishedBowlerId || params.nonStrikerId === unfinishedBowlerId
-  );
+  return getAllowedMidOverBowlerReplacementReasons(params).length > 0;
 }
 
 interface LiveScoringViewProps {
@@ -368,7 +389,7 @@ export const LiveScoringView: React.FC<LiveScoringViewProps> = ({
 
   const effBowlerId = pendingBowlerId || activeInnings.currentBowlerId || '';
   const unfinishedOverBowlerId = getUnfinishedOverBowlerIdForUi(activeInnings);
-  const requiresForcedReplacementReason = isForcedMidOverBowlerReplacementRequired({
+  const allowedReplacementReasons = getAllowedMidOverBowlerReplacementReasons({
     cpEnabled,
     awaitingNewBowler: activeInnings.awaitingNewBowler,
     currentOverBalls: activeInnings.currentOverBalls,
@@ -376,6 +397,11 @@ export const LiveScoringView: React.FC<LiveScoringViewProps> = ({
     strikerId: effStrikerId,
     nonStrikerId: effNonStrikerId,
   });
+  const departingBowlerEnteredBatting = Boolean(
+    unfinishedOverBowlerId &&
+      (effStrikerId === unfinishedOverBowlerId || effNonStrikerId === unfinishedOverBowlerId)
+  );
+  const requiresForcedReplacementReason = allowedReplacementReasons.length > 0;
   const eligibleFielderIds = useMemo(() => {
     if (!cpEnabled) return activeEligibleBowlingIds;
     const excluded = new Set<string>();
@@ -476,13 +502,20 @@ export const LiveScoringView: React.FC<LiveScoringViewProps> = ({
     const isRetirementOnlySubmission = Boolean(
       partial.wicket && isNonDeliveryMatchEvent({ wicket: partial.wicket } as DeliveryEvent)
     );
+    const isSelectedReasonAllowed = allowedReplacementReasons.some(
+      (opt) => opt.value === pendingBowlerReplacementReason
+    );
     if (
       !isRetirementOnlySubmission &&
       requiresForcedReplacementReason &&
       isMidOverReplacementSubmission &&
-      !pendingBowlerReplacementReason
+      !isSelectedReasonAllowed
     ) {
-      setBowlerSheetError('Select a forced replacement reason before continuing.');
+      setBowlerSheetError(
+        departingBowlerEnteredBatting
+          ? 'Select sole remaining batter reason before replacing the unfinished-over bowler.'
+          : 'Select injury or unable to continue before replacing the unfinished-over bowler.'
+      );
       setBowlerSheetOpen(true);
       flashNotice('Select a replacement bowler and reason first.', 'error');
       return 'blocked';
@@ -2518,13 +2551,17 @@ export const LiveScoringView: React.FC<LiveScoringViewProps> = ({
             {requiresForcedReplacementReason && (
               <div className="mb-3 rounded-xl border border-[#B45309]/35 bg-[#B45309]/8 dark:bg-[#F59E0B]/10 dark:border-[#F59E0B]/30 p-3 space-y-2">
                 <div className="text-xs font-semibold text-[#92400E] dark:text-[#FDE68A]">
-                  Forced mid-over replacement reason required
+                  {departingBowlerEnteredBatting
+                    ? 'Forced mid-over replacement reason required'
+                    : 'Mid-over bowler replacement reason required'}
                 </div>
                 <p className="text-[11px] text-[#92400E]/85 dark:text-[#FDE68A]/80">
-                  The active unfinished-over bowler entered batting. Choose a reason before picking the replacement bowler.
+                  {departingBowlerEnteredBatting
+                    ? 'The active unfinished-over bowler entered batting. Confirm sole remaining batter before picking the replacement bowler.'
+                    : 'Replacing an active unfinished-over bowler requires selecting Injury or Unable to continue. Selecting the same bowler requires no reason.'}
                 </p>
                 <div className="grid grid-cols-1 gap-1.5" role="radiogroup" aria-label="Replacement reason">
-                  {FORCED_BOWLER_REPLACEMENT_OPTIONS.map((opt) => {
+                  {allowedReplacementReasons.map((opt) => {
                     const selected = draftReplacementReason === opt.value;
                     return (
                       <button
@@ -2586,13 +2623,18 @@ export const LiveScoringView: React.FC<LiveScoringViewProps> = ({
                     disabled={isBlocked}
                     onClick={() => {
                       if (isBlocked) return;
+                      const isDraftAllowed = allowedReplacementReasons.some(
+                        (opt) => opt.value === draftReplacementReason
+                      );
                       if (
                         requiresForcedReplacementReason &&
                         isReplacementPick &&
-                        !draftReplacementReason
+                        !isDraftAllowed
                       ) {
                         setBowlerSheetError(
-                          'Choose a replacement reason (sole remaining batter, injury, or unable to continue) first.'
+                          departingBowlerEnteredBatting
+                            ? 'Select sole remaining batter before choosing the replacement bowler.'
+                            : 'Select injury or unable to continue before choosing the replacement bowler.'
                         );
                         return;
                       }

@@ -1,9 +1,11 @@
+import 'fake-indexeddb/auto';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import { describe, it } from 'node:test';
+import { after, describe, it } from 'node:test';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import type { DeliveryEvent, Match, MatchConfig, MatchSide, Player } from '../src/types/cricket';
+import { db, recordDeliveryAtomically } from '../src/db/database';
 import {
   computeAllPlayerCareerStats,
   computeAllPlayerCareerStatsWithDiagnostics,
@@ -15,6 +17,7 @@ import { ScorecardView } from '../src/components/ScorecardView';
 import {
   FORCED_BOWLER_REPLACEMENT_OPTIONS,
   LiveScoringView,
+  getAllowedMidOverBowlerReplacementReasons,
   getUnfinishedOverBowlerIdForUi,
   isForcedMidOverBowlerReplacementRequired,
 } from '../src/components/LiveScoringView';
@@ -1070,13 +1073,13 @@ describe('CP-5B: LiveScoringView Innings 2 Openers & Forced Replacement UX', () 
     assert.match(strikerSelect, /Dev Patel/);
   });
 
-  it('requires forced mid-over replacement reason only when unfinished-over bowler enters batting in CP mode', () => {
+  it('enforces context-specific mid-over replacement reasons and skips ordinary end-of-over selection', () => {
     assert.deepEqual(
       FORCED_BOWLER_REPLACEMENT_OPTIONS.map((o) => o.value),
       ['sole-remaining-batter', 'injury', 'unable-to-continue']
     );
 
-    // End-of-over: awaitingNewBowler=true leaves currentBowlerId populated, must NOT count as unfinished over
+    // End-of-over: awaitingNewBowler=true leaves currentBowlerId populated, must NOT require a reason
     assert.equal(
       getUnfinishedOverBowlerIdForUi({
         awaitingNewBowler: true,
@@ -1084,6 +1087,16 @@ describe('CP-5B: LiveScoringView Innings 2 Openers & Forced Replacement UX', () 
         currentBowlerId: 'p4',
       }),
       null
+    );
+    assert.deepEqual(
+      getAllowedMidOverBowlerReplacementReasons({
+        cpEnabled: true,
+        awaitingNewBowler: true,
+        currentOverBalls: [{ id: 'x' }],
+        currentBowlerId: 'p4',
+        strikerId: 'p4',
+      }),
+      []
     );
     assert.equal(
       isForcedMidOverBowlerReplacementRequired({
@@ -1096,7 +1109,17 @@ describe('CP-5B: LiveScoringView Innings 2 Openers & Forced Replacement UX', () 
       false
     );
 
-    // Fresh empty over: must NOT require forced replacement
+    // Fresh empty over: must NOT require a reason
+    assert.deepEqual(
+      getAllowedMidOverBowlerReplacementReasons({
+        cpEnabled: true,
+        awaitingNewBowler: false,
+        currentOverBalls: [],
+        currentBowlerId: 'p4',
+        strikerId: 'p4',
+      }),
+      []
+    );
     assert.equal(
       isForcedMidOverBowlerReplacementRequired({
         cpEnabled: true,
@@ -1108,7 +1131,18 @@ describe('CP-5B: LiveScoringView Innings 2 Openers & Forced Replacement UX', () 
       false
     );
 
-    // Ordinary mid-over where departing bowler is NOT batting: must NOT force prompt
+    // Unfinished over + CP enabled + bowler NOT batting: MUST require injury or unable-to-continue
+    assert.deepEqual(
+      getAllowedMidOverBowlerReplacementReasons({
+        cpEnabled: true,
+        awaitingNewBowler: false,
+        currentOverBalls: [{ id: 'b1' }],
+        currentBowlerId: 'p4',
+        strikerId: 'p1',
+        nonStrikerId: 'p2',
+      }).map((o) => o.value),
+      ['injury', 'unable-to-continue']
+    );
     assert.equal(
       isForcedMidOverBowlerReplacementRequired({
         cpEnabled: true,
@@ -1118,10 +1152,21 @@ describe('CP-5B: LiveScoringView Innings 2 Openers & Forced Replacement UX', () 
         strikerId: 'p1',
         nonStrikerId: 'p2',
       }),
-      false
+      true
     );
 
-    // Unfinished over + CP enabled + bowler entered batting (striker or non-striker): MUST require reason
+    // Unfinished over + CP enabled + bowler entered batting (striker or non-striker): MUST require ONLY sole-remaining-batter
+    assert.deepEqual(
+      getAllowedMidOverBowlerReplacementReasons({
+        cpEnabled: true,
+        awaitingNewBowler: false,
+        currentOverBalls: [{ id: 'b1' }],
+        currentBowlerId: 'p4',
+        strikerId: 'p4',
+        nonStrikerId: 'p2',
+      }).map((o) => o.value),
+      ['sole-remaining-batter']
+    );
     assert.equal(
       isForcedMidOverBowlerReplacementRequired({
         cpEnabled: true,
@@ -1132,6 +1177,17 @@ describe('CP-5B: LiveScoringView Innings 2 Openers & Forced Replacement UX', () 
         nonStrikerId: 'p2',
       }),
       true
+    );
+    assert.deepEqual(
+      getAllowedMidOverBowlerReplacementReasons({
+        cpEnabled: true,
+        awaitingNewBowler: false,
+        currentOverBalls: [{ id: 'b1' }],
+        currentBowlerId: 'p4',
+        strikerId: 'p1',
+        nonStrikerId: 'p4',
+      }).map((o) => o.value),
+      ['sole-remaining-batter']
     );
     assert.equal(
       isForcedMidOverBowlerReplacementRequired({
@@ -1146,6 +1202,16 @@ describe('CP-5B: LiveScoringView Innings 2 Openers & Forced Replacement UX', () 
     );
 
     // Non-CP match: never requires CP forced replacement reason
+    assert.deepEqual(
+      getAllowedMidOverBowlerReplacementReasons({
+        cpEnabled: false,
+        awaitingNewBowler: false,
+        currentOverBalls: [{ id: 'b1' }],
+        currentBowlerId: 'p4',
+        strikerId: 'p4',
+      }),
+      []
+    );
     assert.equal(
       isForcedMidOverBowlerReplacementRequired({
         cpEnabled: false,
@@ -1158,7 +1224,7 @@ describe('CP-5B: LiveScoringView Innings 2 Openers & Forced Replacement UX', () 
     );
   });
 
-  it('resets transient replacement reason state in clearTransientCreaseState and closeBowlerSheet', () => {
+  it('wires reason gating, atomic forwarding, and transient-state reset on Cancel/close/save in LiveScoringView', () => {
     const liveSrc = fs.readFileSync('src/components/LiveScoringView.tsx', 'utf8');
     const clearFn = liveSrc.split('const clearTransientCreaseState = () => {')[1]?.split('};')[0] || '';
     assert.match(clearFn, /setPendingBowlerId\(''\)/);
@@ -1171,6 +1237,21 @@ describe('CP-5B: LiveScoringView Innings 2 Openers & Forced Replacement UX', () 
     assert.match(closeFn, /setBowlerSheetError\(''\)/);
     assert.match(closeFn, /setPendingBowlerId\(''\)/);
     assert.match(closeFn, /setPendingBowlerReplacementReason\(''\)/);
+
+    // Verify backdrop, X close button, and Cancel button clear pending state when a reason is required
+    assert.match(liveSrc, /if \(!isSaving\) closeBowlerSheet\(requiresForcedReplacementReason\);/);
+    assert.match(liveSrc, /onClick=\{\(\) => closeBowlerSheet\(true\)\}/);
+
+    // Verify recordDelivery gates against allowedReplacementReasons, forwards reason, and resets state on save
+    assert.match(
+      liveSrc,
+      /const isSelectedReasonAllowed = allowedReplacementReasons\.some\(\s*\(opt\) => opt\.value === pendingBowlerReplacementReason/
+    );
+    assert.match(
+      liveSrc,
+      /bowlerReplacementReason:\s*isMidOverReplacementSubmission && pendingBowlerReplacementReason\s*\?\s*pendingBowlerReplacementReason\s*:\s*undefined/
+    );
+    assert.match(liveSrc, /clearTransientCreaseState\(\);\s*return 'saved';/);
   });
 
   it('EditDeliveryModal export remains valid and renders cleanly without mutating stored delivery', () => {
@@ -1246,5 +1327,243 @@ describe('CP-5B: LiveScoringView Innings 2 Openers & Forced Replacement UX', () 
       })
     );
     assert.equal(closedHtml, '');
+  });
+});
+
+describe('CP-5B: Bowler Replacement Reason Persistence via recordDeliveryAtomically', () => {
+  async function resetRealDb(
+    seedMatches: Match[] = [],
+    seedDeliveries: DeliveryEvent[] = []
+  ): Promise<void> {
+    if (!db.isOpen()) {
+      await db.open();
+    }
+    await db.transaction('rw', [db.players, db.teams, db.matches, db.deliveries], async () => {
+      await Promise.all([
+        db.players.clear(),
+        db.teams.clear(),
+        db.matches.clear(),
+        db.deliveries.clear(),
+      ]);
+      if (seedMatches.length > 0) {
+        await db.matches.bulkPut(seedMatches);
+      }
+      if (seedDeliveries.length > 0) {
+        await db.deliveries.bulkPut(seedDeliveries);
+      }
+    });
+  }
+
+  function makeCpLiveMatch(id: string, overrides: Partial<Match> = {}): Match {
+    return {
+      id,
+      title: 'CP-5B Replacement Match',
+      venue: 'Oval',
+      date: '2026-12-24',
+      mode: 'team',
+      status: 'live',
+      config: makeConfig({ oversPerInnings: 2, ballsPerOver: 6, playersPerSide: 4 }),
+      commonPlayerMode: 'explicit',
+      commonPlayerIds: [],
+      membershipHistory: [],
+      sideA: makeSide('sA', 'Side A', 'SDA', ['p1', 'p2', 'p3']),
+      sideB: makeSide('sB', 'Side B', 'SDB', ['p4', 'p5']),
+      tossWinnerSideId: 'sA',
+      tossDecision: 'bat',
+      battingFirstSideId: 'sA',
+      currentInningsNumber: 1,
+      inningsMeta: {
+        1: {
+          inningsNumber: 1,
+          battingSideId: 'sA',
+          bowlingSideId: 'sB',
+          openerStrikerId: 'p1',
+          openerNonStrikerId: 'p2',
+          openingBowlerId: 'p4',
+          maxWicketsAtStart: 3,
+          startedAt: 100,
+        },
+      },
+      createdAt: 100,
+      updatedAt: 100,
+      ...overrides,
+    };
+  }
+
+  after(() => {
+    db.close();
+  });
+
+  it('persists injury and unable-to-continue reasons on DeliveryEvent during unfinished overs when bowler is not batting', async () => {
+    for (const reason of ['injury', 'unable-to-continue'] as const) {
+      const matchId = `m_cp5b_${reason}`;
+      const match = makeCpLiveMatch(matchId);
+      const firstBall = makeDelivery(matchId, 1, {
+        strikerId: 'p1',
+        nonStrikerId: 'p2',
+        bowlerId: 'p4',
+        batRuns: 0,
+        battingSideId: 'sA',
+        bowlingSideId: 'sB',
+      });
+      await resetRealDb([match], [firstBall]);
+
+      const res = await recordDeliveryAtomically({
+        matchId,
+        expectedInningsNumber: 1,
+        strikerId: 'p1',
+        nonStrikerId: 'p2',
+        bowlerId: 'p5',
+        manualBowler: true,
+        bowlerReplacementReason: reason,
+        batRuns: 1,
+        extraRuns: 0,
+        playerNameMap: PLAYER_NAME_MAP,
+      });
+
+      assert.equal(res.status, 'saved');
+      const stored = await db.deliveries.get(res.delivery.id);
+      assert.equal(stored?.bowlerId, 'p5');
+      assert.equal(stored?.bowlerReplacementReason, reason);
+
+      // Clarifies actual persistence contract: DeliveryEvent stores the reason; membershipHistory is untouched.
+      const storedMatch = await db.matches.get(matchId);
+      assert.deepEqual(storedMatch?.membershipHistory ?? [], []);
+    }
+  });
+
+  it('blocks missing reason and surfaces pre-existing DB/engine unfinished-over conflict when departing bowler enters batting', async () => {
+    const matchId = 'm_cp5b_sole';
+    const match = makeCpLiveMatch(matchId, {
+      commonPlayerIds: ['p4'],
+      membershipHistory: [
+        {
+          id: 'mh_promote_p4',
+          playerId: 'p4',
+          action: 'promote-common',
+          effectiveAfterDeliveryCount: 0,
+          reason: 'mid-match-common-player',
+          recordedAt: 90,
+        },
+        {
+          id: 'mh_add_p4_a',
+          playerId: 'p4',
+          sideId: 'sA',
+          action: 'add-side',
+          effectiveAfterDeliveryCount: 0,
+          reason: 'mid-match-common-player',
+          recordedAt: 91,
+        },
+      ],
+      sideA: makeSide('sA', 'Side A', 'SDA', ['p1', 'p2']),
+      sideB: makeSide('sB', 'Side B', 'SDB', ['p4', 'p5']),
+      inningsMeta: {
+        1: {
+          inningsNumber: 1,
+          battingSideId: 'sA',
+          bowlingSideId: 'sB',
+          openerStrikerId: 'p1',
+          openerNonStrikerId: 'p2',
+          openingBowlerId: 'p4',
+          maxWicketsAtStart: 2,
+          startedAt: 100,
+        },
+      },
+    });
+    const firstBall = makeDelivery(matchId, 1, {
+      strikerId: 'p1',
+      nonStrikerId: 'p2',
+      bowlerId: 'p4',
+      batRuns: 0,
+      battingSideId: 'sA',
+      bowlingSideId: 'sB',
+      wicket: {
+        dismissalType: 'bowled',
+        dismissedPlayerId: 'p1',
+      },
+    });
+    await resetRealDb([match], [firstBall]);
+
+    // Missing reason MUST be blocked specifically for forced mid-over replacement reason
+    const blocked = await recordDeliveryAtomically({
+      matchId,
+      expectedInningsNumber: 1,
+      strikerId: 'p4',
+      nonStrikerId: 'p2',
+      bowlerId: 'p5',
+      manualBowler: true,
+      manualIncomingBatterId: 'p4',
+      manualIncomingBatterEnd: 'striker',
+      batRuns: 0,
+      extraRuns: 0,
+      playerNameMap: PLAYER_NAME_MAP,
+    });
+    assert.equal(blocked.status, 'validation-blocked');
+    assert.match(blocked.error, /bowlerReplacementReason/i);
+
+    // Pre-existing DB/engine gap (out of CP-5B scope to modify): even when manualBowler=true,
+    // replacement bowlerId='p5', and bowlerReplacementReason='sole-remaining-batter' are passed,
+    // recordDeliveryAtomically still forwards currentUnfinishedOverBowlerId='p4' to
+    // validateCommonPlayerDeliveryEligibility / computeInnings, which reject p4 entering batting.
+    const withReason = await recordDeliveryAtomically({
+      matchId,
+      expectedInningsNumber: 1,
+      strikerId: 'p4',
+      nonStrikerId: 'p2',
+      bowlerId: 'p5',
+      manualBowler: true,
+      bowlerReplacementReason: 'sole-remaining-batter',
+      manualIncomingBatterId: 'p4',
+      manualIncomingBatterEnd: 'striker',
+      batRuns: 1,
+      extraRuns: 0,
+      playerNameMap: PLAYER_NAME_MAP,
+    });
+    assert.equal(withReason.status, 'validation-blocked');
+    assert.ok(
+      withReason.issues.some(
+        (i) =>
+          i.code === 'bowler-committed-to-unfinished-over' ||
+          i.code === 'sole-remaining-batter-requires-bowler-replacement'
+      ),
+      `Expected unfinished-over conflict issue, got: ${JSON.stringify(withReason.issues)}`
+    );
+
+    // Failed validation leaves both deliveries and membershipHistory untouched
+    assert.equal(await db.deliveries.where('matchId').equals(matchId).count(), 1);
+    const storedMatch = await db.matches.get(matchId);
+    assert.equal(storedMatch?.membershipHistory?.length, 2);
+  });
+
+  it('allows ordinary end-of-over bowler selection without any replacement reason', async () => {
+    const matchId = 'm_cp5b_eoo';
+    const match = makeCpLiveMatch(matchId);
+    const over1 = Array.from({ length: 6 }, (_, idx) =>
+      makeDelivery(matchId, idx + 1, {
+        strikerId: 'p1',
+        nonStrikerId: 'p2',
+        bowlerId: 'p4',
+        batRuns: 0,
+        battingSideId: 'sA',
+        bowlingSideId: 'sB',
+      })
+    );
+    await resetRealDb([match], over1);
+
+    const res = await recordDeliveryAtomically({
+      matchId,
+      expectedInningsNumber: 1,
+      strikerId: 'p2',
+      nonStrikerId: 'p1',
+      bowlerId: 'p5',
+      manualBowler: true,
+      batRuns: 1,
+      extraRuns: 0,
+      playerNameMap: PLAYER_NAME_MAP,
+    });
+    assert.equal(res.status, 'saved');
+    const stored = await db.deliveries.get(res.delivery.id);
+    assert.equal(stored?.bowlerId, 'p5');
+    assert.equal(stored?.bowlerReplacementReason, undefined);
   });
 });
