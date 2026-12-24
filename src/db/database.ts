@@ -181,7 +181,8 @@ export async function refreshMatchSummary(
     match.config,
     {},
     undefined,
-    inn1ExternalPenalties
+    inn1ExternalPenalties,
+    { match }
   );
 
   const summary: Match['summary'] = {
@@ -205,7 +206,8 @@ export async function refreshMatchSummary(
       match.config,
       {},
       inn1.totalRuns + 1,
-      inn2ExternalPenalties
+      inn2ExternalPenalties,
+      { match }
     );
     summary.innings2 = {
       runs: inn2.totalRuns,

@@ -18,9 +18,170 @@ import type {
   PlayerCareerStats,
   WicketInfo,
 } from '../types/cricket';
+import {
+  countBowledDeliveries,
+  getBowlerLegalBallsForSide,
+  getEligibleRosterForSideAtDeliveryCount,
+  getMembershipStateAtDeliveryCount,
+  isCommonPlayerEnabled,
+  resolveDeliverySides,
+  resolveFrozenMaxWickets,
+  validateCommonPlayerDeliveryEligibility,
+  type DeliverySideErrorCode,
+  type DeliverySideResolution,
+  type EligibilityIssueCode,
+} from './commonPlayer';
 
 /** Technical per-delivery run ceiling aligned across scoring engine, UI, and backup v3. */
 export const DELIVERY_RUNS_MAX = 20;
+
+export type CommonPlayerScoringIssueCode =
+  | DeliverySideErrorCode
+  | EligibilityIssueCode
+  | 'membership-history-error'
+  | 'missing-replacement-reason'
+  | 'invalid-bowler-replacement-reason'
+  | 'bowler-quota-exceeded-warning';
+
+export interface CommonPlayerScoringIssue {
+  severity: 'warning' | 'error';
+  code: CommonPlayerScoringIssueCode;
+  message: string;
+  deliveryId?: string;
+  sequence?: number;
+  playerId?: string;
+  sideId?: string;
+}
+
+export interface ComputeInningsCommonPlayerOptions {
+  /** Optional parent Match context enabling CP-3A attribution, membership replay, frozen wickets & quota validation. */
+  match?: Match;
+  /** Optional prior-innings deliveries (e.g., Innings 1 deliveries when computing Innings 2) for cross-innings bowled-delivery count & per-side quota tracking. */
+  priorDeliveries?: readonly DeliveryEvent[];
+  /** Optional complete match deliveries stream used to resolve cross-innings continuity when `priorDeliveries` is omitted. */
+  allMatchDeliveries?: readonly DeliveryEvent[];
+}
+
+export type ComputedInningsResult = ComputedInnings & {
+  /** Structured Common Player / explicit side-attribution validation issues (present only when issues are detected). */
+  validationIssues?: CommonPlayerScoringIssue[];
+  /** True when one or more blocking `'error'` issues occurred in `validationIssues`. */
+  hasBlockingValidationErrors?: boolean;
+};
+
+const VALID_BOWLER_REPLACEMENT_REASONS = new Set<string>([
+  'common-player-switch',
+  'sole-remaining-batter',
+  'injury',
+  'unable-to-continue',
+  'manual',
+]);
+
+const FORCED_BOWLER_REPLACEMENT_REASONS = new Set<string>([
+  'sole-remaining-batter',
+  'injury',
+  'unable-to-continue',
+]);
+
+/**
+ * Runtime-safe wrapper around CP-1 `resolveDeliverySides`.
+ * Guards against malformed non-string values (e.g., `null`, numbers, objects)
+ * before delegating to `resolveDeliverySides`, so callers always receive a
+ * structured failure instead of an unhandled TypeError.
+ */
+function resolveDeliverySidesSafely(
+  match: Match,
+  delivery: Pick<DeliveryEvent, 'inningsNumber' | 'battingSideId' | 'bowlingSideId'>
+): DeliverySideResolution {
+  const rawBat: unknown = delivery.battingSideId;
+  const rawBowl: unknown = delivery.bowlingSideId;
+  const hasBat = rawBat !== undefined;
+  const hasBowl = rawBowl !== undefined;
+
+  if ((hasBat && typeof rawBat !== 'string') || (hasBowl && typeof rawBowl !== 'string')) {
+    return {
+      valid: false,
+      errorCode: 'invalid-explicit-sides',
+      message:
+        'Delivery has invalid explicit side attribution (null or non-string side IDs are rejected).',
+    };
+  }
+
+  return resolveDeliverySides(match, delivery);
+}
+
+/**
+ * Validates raw explicit side-attribution fields when `computeInnings` is called
+ * without a parent `Match` context. Both `undefined` passes cleanly as legacy.
+ */
+function validateStructuralExplicitSides(
+  delivery: Pick<DeliveryEvent, 'battingSideId' | 'bowlingSideId'>
+): { valid: true } | { valid: false; errorCode: DeliverySideErrorCode; message: string } {
+  const rawBat: unknown = delivery.battingSideId;
+  const rawBowl: unknown = delivery.bowlingSideId;
+  const hasBat = rawBat !== undefined;
+  const hasBowl = rawBowl !== undefined;
+
+  if (!hasBat && !hasBowl) {
+    return { valid: true };
+  }
+
+  if ((hasBat && typeof rawBat !== 'string') || (hasBowl && typeof rawBowl !== 'string')) {
+    return {
+      valid: false,
+      errorCode: 'invalid-explicit-sides',
+      message:
+        'Delivery has invalid explicit side attribution (null or non-string side IDs are rejected).',
+    };
+  }
+
+  if (hasBat && hasBowl) {
+    const bat = rawBat as string;
+    const bowl = rawBowl as string;
+    if (bat.trim() === '' || bowl.trim() === '' || bat === bowl) {
+      return {
+        valid: false,
+        errorCode: 'invalid-explicit-sides',
+        message: `Delivery has invalid explicit side attribution (battingSideId="${bat}", bowlingSideId="${bowl}").`,
+      };
+    }
+    return { valid: true };
+  }
+
+  const supplied = (hasBat ? rawBat : rawBowl) as string;
+  if (supplied.trim() === '') {
+    return {
+      valid: false,
+      errorCode: 'invalid-explicit-sides',
+      message:
+        'Delivery has malformed empty explicit side attribution; empty strings are not treated as absent.',
+    };
+  }
+  return {
+    valid: false,
+    errorCode: 'partial-explicit-sides',
+    message:
+      'Delivery has partial explicit side attribution; both battingSideId and bowlingSideId must be provided together.',
+  };
+}
+
+function collectPriorInningsDeliveries(
+  inningsNumber: 1 | 2,
+  rawEvents: readonly DeliveryEvent[],
+  options?: ComputeInningsCommonPlayerOptions
+): DeliveryEvent[] {
+  if (inningsNumber <= 1) return [];
+  const source = options?.priorDeliveries ?? options?.allMatchDeliveries ?? rawEvents;
+  const seenIds = new Set<string>();
+  const prior: DeliveryEvent[] = [];
+  for (const ev of source) {
+    if (ev.inningsNumber < inningsNumber && !seenIds.has(ev.id)) {
+      seenIds.add(ev.id);
+      prior.push(ev);
+    }
+  }
+  return prior.sort((a, b) => a.sequence - b.sequence || a.timestamp - b.timestamp);
+}
 
 export const DEFAULT_DISMISSAL_RULES: Readonly<DismissalRuleSet> = {
   bowled: true,
@@ -651,12 +812,41 @@ export function computeInnings(
   config: MatchConfig,
   playerNameMap: Record<string, string> = {},
   target?: number,
-  externalPenaltyRuns = 0
-): ComputedInnings {
+  externalPenaltyRuns = 0,
+  options?: ComputeInningsCommonPlayerOptions
+): ComputedInningsResult {
   const bpo = Math.max(1, config.ballsPerOver);
   const events = [...rawEvents]
     .filter((e) => e.inningsNumber === meta.inningsNumber)
     .sort((a, b) => a.sequence - b.sequence || a.timestamp - b.timestamp);
+  const match = options?.match;
+  const cpEnabled = Boolean(match && isCommonPlayerEnabled(match));
+  const effectiveConfig = getEffectiveMatchConfig(config);
+  const priorInningsEvents = match
+    ? collectPriorInningsDeliveries(meta.inningsNumber, rawEvents, options)
+    : [];
+  const inningsStartDeliveryCount = match
+    ? countBowledDeliveries(priorInningsEvents, isNonDeliveryMatchEvent)
+    : 0;
+  const validationIssues: CommonPlayerScoringIssue[] = [];
+  const seenMembershipIssueKeys = new Set<string>();
+  const validatedPriorDeliveries: DeliveryEvent[] = [];
+  if (match && priorInningsEvents.length > 0) {
+    for (const priorEv of priorInningsEvents) {
+      const priorSideRes = resolveDeliverySidesSafely(match, priorEv);
+      if (priorSideRes.valid) {
+        validatedPriorDeliveries.push(priorEv);
+      } else {
+        validationIssues.push({
+          severity: 'error',
+          code: priorSideRes.errorCode,
+          deliveryId: priorEv.id,
+          sequence: priorEv.sequence,
+          message: priorSideRes.message,
+        });
+      }
+    }
+  }
 
   const battingOrder: string[] = [];
   const batterMap = new Map<string, BatsmanInningsStats>();
@@ -721,7 +911,9 @@ export function computeInnings(
   };
 
   const uniqueBattingPlayerIds = Array.from(new Set(battingSide.playerIds));
-  const maxWickets = getMaxWickets(config, uniqueBattingPlayerIds.length);
+  const maxWickets = match
+    ? resolveFrozenMaxWickets(match, meta.inningsNumber, uniqueBattingPlayerIds.length)
+    : getMaxWickets(config, uniqueBattingPlayerIds.length);
   const maxLegalBalls = Math.max(1, config.oversPerInnings * bpo);
 
   let strikerId: string | null = meta.openerStrikerId || null;
@@ -756,8 +948,332 @@ export function computeInnings(
   const computedDeliveries: ComputedDelivery[] = [];
   const overMap = new Map<number, OverSummary>();
   let overCompletedFlag = false;
+  let bowledCountSoFar = inningsStartDeliveryCount;
+  const validatedCurrentInningsDeliveries: DeliveryEvent[] = [];
+  const legacyBowlerLegalBallsBySide = new Map<string, number>();
 
   for (const event of events) {
+    const isRetirementOnly = isNonDeliveryMatchEvent(event);
+    const deliveryCountBefore = bowledCountSoFar;
+    const enteringStrikerId = strikerId;
+    const enteringNonStrikerId = nonStrikerId;
+    const enteringBowlerId = currentBowlerId;
+    const wasAwaitingNewBowler = awaitingNewBowler;
+    const wasAwaitingNewBatter = awaitingNewBatter;
+
+    // Validate delivery-side attribution (fail closed on malformed/partial explicit attribution).
+    const sideRes: DeliverySideResolution | null = match
+      ? resolveDeliverySidesSafely(match, event)
+      : null;
+    if (match && sideRes && !sideRes.valid) {
+      validationIssues.push({
+        severity: 'error',
+        code: sideRes.errorCode,
+        deliveryId: event.id,
+        sequence: event.sequence,
+        message: sideRes.message,
+      });
+    } else if (!match) {
+      const structural = validateStructuralExplicitSides(event);
+      if (!structural.valid) {
+        validationIssues.push({
+          severity: 'error',
+          code: structural.errorCode,
+          deliveryId: event.id,
+          sequence: event.sequence,
+          message: structural.message,
+        });
+      }
+    }
+
+    // Validate bowlerReplacementReason metadata if explicitly supplied.
+    if (
+      event.bowlerReplacementReason !== undefined &&
+      (typeof event.bowlerReplacementReason !== 'string' ||
+        !VALID_BOWLER_REPLACEMENT_REASONS.has(event.bowlerReplacementReason))
+    ) {
+      validationIssues.push({
+        severity: 'error',
+        code: 'invalid-bowler-replacement-reason',
+        deliveryId: event.id,
+        sequence: event.sequence,
+        playerId: event.bowlerId || undefined,
+        message: `Delivery "${event.id}" has an invalid bowlerReplacementReason "${String(
+          event.bowlerReplacementReason
+        )}".`,
+      });
+    }
+
+    // CP-3A membership replay & delivery eligibility validation (read-only; never mutates match or events).
+    if (match && cpEnabled) {
+      const snapshot = getMembershipStateAtDeliveryCount(match, deliveryCountBefore);
+      for (const mIssue of snapshot.issues) {
+        const key = `${mIssue.eventId}:${mIssue.code}`;
+        if (seenMembershipIssueKeys.has(key)) continue;
+        seenMembershipIssueKeys.add(key);
+        validationIssues.push({
+          severity: mIssue.severity,
+          code: 'membership-history-error',
+          deliveryId: event.id,
+          sequence: event.sequence,
+          playerId: mIssue.playerId,
+          sideId: mIssue.sideId,
+          message: mIssue.message,
+        });
+      }
+
+      if (sideRes && sideRes.valid) {
+        const candidateStrikerId =
+          event.strikerId && !outPlayers.has(event.strikerId)
+            ? event.strikerId
+            : enteringStrikerId || '';
+        const candidateNonStrikerId =
+          event.nonStrikerId &&
+          event.nonStrikerId !== candidateStrikerId &&
+          !outPlayers.has(event.nonStrikerId)
+            ? event.nonStrikerId
+            : config.lastManBatting && !event.nonStrikerId
+              ? ''
+              : enteringNonStrikerId || '';
+        const effCandidateStriker =
+          event.swapStrikeBefore === true && candidateStrikerId && candidateNonStrikerId
+            ? candidateNonStrikerId
+            : candidateStrikerId;
+        const effCandidateNonStriker =
+          event.swapStrikeBefore === true && candidateStrikerId && candidateNonStrikerId
+            ? candidateStrikerId
+            : candidateNonStrikerId;
+
+        const isMidOverReplacement = Boolean(
+          !isRetirementOnly &&
+            !wasAwaitingNewBowler &&
+            enteringBowlerId &&
+            event.bowlerId &&
+            event.bowlerId !== enteringBowlerId
+        );
+        const effCandidateBowler = !isRetirementOnly
+          ? event.bowlerId || enteringBowlerId || ''
+          : '';
+        const hasValidForcedReason = Boolean(
+          event.bowlerReplacementReason &&
+            FORCED_BOWLER_REPLACEMENT_REASONS.has(event.bowlerReplacementReason)
+        );
+        const enteringBowlerEnteredBatting = Boolean(
+          enteringBowlerId &&
+            (effCandidateStriker === enteringBowlerId ||
+              effCandidateNonStriker === enteringBowlerId)
+        );
+
+        // Enforce required reason metadata for forced mid-over replacement where engine has full context.
+        if (
+          isMidOverReplacement &&
+          enteringBowlerEnteredBatting &&
+          event.manualBowler === true &&
+          !hasValidForcedReason
+        ) {
+          validationIssues.push({
+            severity: 'error',
+            code: 'missing-replacement-reason',
+            deliveryId: event.id,
+            sequence: event.sequence,
+            playerId: effCandidateBowler || undefined,
+            sideId: sideRes.bowlingSideId,
+            message:
+              'Forced mid-over bowler replacement requires a valid bowlerReplacementReason (sole-remaining-batter, injury, or unable-to-continue).',
+          });
+        }
+
+        const isPendingManualBatter = Boolean(
+          event.manualIncomingBatterId &&
+            event.manualIncomingBatterId !== effCandidateStriker &&
+            event.manualIncomingBatterId !== effCandidateNonStriker
+        );
+        const pendingIncomingBatterId =
+          event.wicket?.nextBatterId ||
+          (isPendingManualBatter ? event.manualIncomingBatterId : undefined);
+
+        const battingEligibleIds =
+          sideRes.battingSideId === match.sideA.id
+            ? snapshot.sideA.eligibleIds
+            : snapshot.sideB.eligibleIds;
+        const excludedForRemaining = new Set<string>([...outPlayers]);
+        if (!effectiveConfig.allowRetiredHurtReturn) {
+          for (const rh of retiredHurtPlayers) excludedForRemaining.add(rh);
+        }
+        if (effCandidateStriker) excludedForRemaining.add(effCandidateStriker);
+        if (effCandidateNonStriker) excludedForRemaining.add(effCandidateNonStriker);
+        if (event.wicket?.dismissedPlayerId) {
+          excludedForRemaining.add(event.wicket.dismissedPlayerId);
+        }
+        const remainingEligibleBatters = battingEligibleIds.filter(
+          (id) => !excludedForRemaining.has(id)
+        );
+
+        // Only treat enteringBowlerId as still committed when no explicit forced replacement occurred on this ball.
+        const forcedReplacementCommitted = Boolean(
+          isMidOverReplacement &&
+            event.manualBowler === true &&
+            effCandidateBowler !== enteringBowlerId &&
+            hasValidForcedReason
+        );
+        const isOverEndingOnThisBall =
+          !isRetirementOnly && isLegalDelivery(event, config) && (legalBalls + 1) % bpo === 0;
+        const currentOverInProgress = overMap.has(Math.floor(legalBalls / bpo) + 1);
+        const currentUnfinishedOverBowlerId = forcedReplacementCommitted
+          ? null
+          : !isRetirementOnly &&
+              pendingIncomingBatterId &&
+              !isOverEndingOnThisBall &&
+              effCandidateBowler
+            ? effCandidateBowler
+            : !wasAwaitingNewBowler && currentOverInProgress && enteringBowlerId
+              ? enteringBowlerId
+              : null;
+
+        if (!isRetirementOnly) {
+          const priorValidatedForQuota = [
+            ...validatedPriorDeliveries,
+            ...validatedCurrentInningsDeliveries,
+          ];
+          const bowlerLegalBallsForSide = effCandidateBowler
+            ? getBowlerLegalBallsForSide(
+                match,
+                priorValidatedForQuota,
+                effCandidateBowler,
+                sideRes.bowlingSideId,
+                isLegalDelivery
+              )
+            : 0;
+          const isNewOver = wasAwaitingNewBowler && legalBalls > 0;
+          const eligResult = validateCommonPlayerDeliveryEligibility({
+            match,
+            inningsNumber: meta.inningsNumber,
+            deliveryCountBefore,
+            battingSideId: event.battingSideId,
+            bowlingSideId: event.bowlingSideId,
+            strikerId: effCandidateStriker,
+            nonStrikerId: effCandidateNonStriker || undefined,
+            pendingIncomingBatterId: pendingIncomingBatterId || undefined,
+            bowlerId: effCandidateBowler,
+            fielderId: event.wicket?.fielderId || undefined,
+            isNewOver,
+            isMidOverReplacement,
+            explicitlySelectedByScorer: event.manualBowler === true,
+            lastOverBowlerIdForSide: isNewOver || isMidOverReplacement ? lastOverBowlerId : null,
+            bowlerLegalBallsForSide,
+            currentUnfinishedOverBowlerId,
+            remainingEligibleBatters,
+          });
+          for (const issue of eligResult.issues) {
+            validationIssues.push({
+              severity: 'error',
+              code: issue.code,
+              deliveryId: event.id,
+              sequence: event.sequence,
+              playerId: issue.playerId,
+              sideId: issue.sideId,
+              message: issue.message,
+            });
+          }
+        } else {
+          // Pure non-delivery event (retired-hurt / retired-out / timed-out):
+          // validate batting eligibility and any pending incoming batter against unfinished-over commitments
+          // without imposing active-bowler or quota checks on a zero-ball event.
+          const battingEligibleSet = new Set(battingEligibleIds);
+          if (effCandidateStriker && !battingEligibleSet.has(effCandidateStriker)) {
+            validationIssues.push({
+              severity: 'error',
+              code: 'batter-not-eligible-on-side',
+              deliveryId: event.id,
+              sequence: event.sequence,
+              playerId: effCandidateStriker,
+              sideId: sideRes.battingSideId,
+              message: `Striker "${effCandidateStriker}" is not eligible for batting side "${sideRes.battingSideId}".`,
+            });
+          }
+          if (effCandidateNonStriker && !battingEligibleSet.has(effCandidateNonStriker)) {
+            validationIssues.push({
+              severity: 'error',
+              code: 'batter-not-eligible-on-side',
+              deliveryId: event.id,
+              sequence: event.sequence,
+              playerId: effCandidateNonStriker,
+              sideId: sideRes.battingSideId,
+              message: `Non-striker "${effCandidateNonStriker}" is not eligible for batting side "${sideRes.battingSideId}".`,
+            });
+          }
+          if (pendingIncomingBatterId && !battingEligibleSet.has(pendingIncomingBatterId)) {
+            validationIssues.push({
+              severity: 'error',
+              code: 'pending-batter-not-eligible-on-side',
+              deliveryId: event.id,
+              sequence: event.sequence,
+              playerId: pendingIncomingBatterId,
+              sideId: sideRes.battingSideId,
+              message: `Pending incoming batter "${pendingIncomingBatterId}" is not eligible for batting side "${sideRes.battingSideId}".`,
+            });
+          }
+          if (
+            pendingIncomingBatterId &&
+            currentUnfinishedOverBowlerId &&
+            pendingIncomingBatterId === currentUnfinishedOverBowlerId
+          ) {
+            const isSoleRemaining =
+              remainingEligibleBatters.length === 1 &&
+              remainingEligibleBatters[0] === pendingIncomingBatterId;
+            validationIssues.push({
+              severity: 'error',
+              code: isSoleRemaining
+                ? 'sole-remaining-batter-requires-bowler-replacement'
+                : 'bowler-committed-to-unfinished-over',
+              deliveryId: event.id,
+              sequence: event.sequence,
+              playerId: pendingIncomingBatterId,
+              sideId: sideRes.bowlingSideId,
+              message: isSoleRemaining
+                ? `Player "${pendingIncomingBatterId}" is the sole remaining eligible batter and is committed to an unfinished over; an explicit replacement bowler must be selected first.`
+                : `Player "${pendingIncomingBatterId}" is committed to an unfinished over and cannot enter batting until an explicit replacement bowler is selected.`,
+            });
+          }
+        }
+      }
+      void wasAwaitingNewBatter;
+    } else if (
+      match &&
+      !cpEnabled &&
+      !isRetirementOnly &&
+      sideRes &&
+      sideRes.valid &&
+      typeof config.maxOversPerBowler === 'number' &&
+      Number.isFinite(config.maxOversPerBowler) &&
+      config.maxOversPerBowler >= 0
+    ) {
+      // Preserve legacy warning-only behavior for non-CP matches.
+      const legacyBowler = event.bowlerId || enteringBowlerId || '';
+      if (legacyBowler && isLegalDelivery(event, config)) {
+        const key = `${sideRes.bowlingSideId}:${legacyBowler}`;
+        const nextLegal = (legacyBowlerLegalBallsBySide.get(key) ?? 0) + 1;
+        legacyBowlerLegalBallsBySide.set(key, nextLegal);
+        if (nextLegal > config.maxOversPerBowler * bpo) {
+          validationIssues.push({
+            severity: 'warning',
+            code: 'bowler-quota-exceeded-warning',
+            deliveryId: event.id,
+            sequence: event.sequence,
+            playerId: legacyBowler,
+            sideId: sideRes.bowlingSideId,
+            message: `Bowler exceeds maxOversPerBowler (${config.maxOversPerBowler}) at ball #${event.sequence}.`,
+          });
+        }
+      }
+    }
+
+    // Track ONLY verified valid-attribution deliveries for subsequent quota calculations
+    // so malformed attribution can never be misattributed to either team.
+    if (match && sideRes && sideRes.valid) {
+      validatedCurrentInningsDeliveries.push(event);
+    }
+
     // Allow explicit lineup sync from event when user swapped strike or picked next batter/bowler
     // Guard against already-dismissed batters re-entering via lineup override (B5.4).
     if (event.strikerId && !outPlayers.has(event.strikerId)) {
@@ -813,7 +1329,6 @@ export function computeInnings(
       activePartnership.batter2Id = nonStrikerId;
     }
 
-    const isRetirementOnly = isNonDeliveryMatchEvent(event);
     if (!isRetirementOnly && event.bowlerId) {
       currentBowlerId = event.bowlerId;
       awaitingNewBowler = false;
@@ -1166,14 +1681,23 @@ export function computeInnings(
         else if (awaitingBatterEnd === 'non-striker') awaitingBatterEnd = 'striker';
       }
     }
+
+    // Advance bowled-delivery ordinal count strictly AFTER processing this event
+    // (wides & no-balls increment count; non-delivery retirement/timed-out events do not).
+    if (!isRetirementOnly) {
+      bowledCountSoFar += 1;
+    }
   }
 
   // Handle last-man batting: if only 1 batter remains on crease and no one left to bat, clear awaitingNewBatter
-  const effectiveConfig = getEffectiveMatchConfig(config);
   const battedOrOutOrRetired = new Set<string>([...outPlayers, ...retiredHurtPlayers]);
   if (strikerId) battedOrOutOrRetired.add(strikerId);
   if (nonStrikerId) battedOrOutOrRetired.add(nonStrikerId);
-  const availableFreshBatters = uniqueBattingPlayerIds.filter((id) => !battedOrOutOrRetired.has(id));
+  const availableBattingRoster =
+    match && cpEnabled
+      ? getEligibleRosterForSideAtDeliveryCount(match, meta.battingSideId, bowledCountSoFar)
+      : uniqueBattingPlayerIds;
+  const availableFreshBatters = availableBattingRoster.filter((id) => !battedOrOutOrRetired.has(id));
   const returnableRetiredHurt = effectiveConfig.allowRetiredHurtReturn
     ? Array.from(retiredHurtPlayers)
     : [];
@@ -1298,6 +1822,12 @@ export function computeInnings(
     availableBatters,
     retiredHurtBatters: Array.from(retiredHurtPlayers),
     battingOrder,
+    ...(validationIssues.length > 0
+      ? {
+          validationIssues,
+          hasBlockingValidationErrors: validationIssues.some((i) => i.severity === 'error'),
+        }
+      : {}),
   };
 }
 
@@ -1328,7 +1858,7 @@ export function computeMatchResult(
 
   if (inn2.totalRuns >= inn1.totalRuns + 1) {
     const uniqueInn2PlayerCount = new Set(inn1Bowl.playerIds).size;
-    const maxWkts = getMaxWickets(match.config, uniqueInn2PlayerCount);
+    const maxWkts = resolveFrozenMaxWickets(match, 2, uniqueInn2PlayerCount);
     const wicketsLeft = Math.max(0, maxWkts - inn2.wickets);
     return {
       winnerSideId: inn1Bowl.id,
@@ -1621,6 +2151,8 @@ export interface ReconstructInningsOptions {
   explicitlyEditedIds?: ReadonlySet<string>;
   /** For Innings 1 edits/deletes: number of persisted deliveries already in Innings 2. */
   innings2DeliveryCount?: number;
+  /** Optional parent Match context for frozen max-wickets resolution (CP-3A). */
+  match?: Match;
 }
 
 export interface ReconstructionResult {
@@ -1653,11 +2185,15 @@ function captureBaselineSnapshots(
   battingSide: MatchSide,
   config: MatchConfig,
   target: number | undefined,
-  externalPenaltyRuns: number
+  externalPenaltyRuns: number,
+  match?: Match
 ): Map<string, BaselineSnapshot> {
   const snapshots = new Map<string, BaselineSnapshot>();
   const bpo = Math.max(1, config.ballsPerOver);
-  const maxWickets = getMaxWickets(config, Array.from(new Set(battingSide.playerIds)).length);
+  const uniqueBaselineBattingCount = Array.from(new Set(battingSide.playerIds)).length;
+  const maxWickets = match
+    ? resolveFrozenMaxWickets(match, meta.inningsNumber, uniqueBaselineBattingCount)
+    : getMaxWickets(config, uniqueBaselineBattingCount);
 
   let strikerId: string | null = meta.openerStrikerId || null;
   let nonStrikerId: string | null = meta.openerNonStrikerId || null;
@@ -1857,7 +2393,10 @@ export function reconstructInningsDeliveries(
 ): ReconstructionResult {
   const bpo = Math.max(1, config.ballsPerOver);
   const maxLegalBalls = Math.max(1, config.oversPerInnings * bpo);
-  const maxWickets = getMaxWickets(config, Array.from(new Set(battingSide.playerIds)).length);
+  const uniqueReconBattingCount = Array.from(new Set(battingSide.playerIds)).length;
+  const maxWickets = options.match
+    ? resolveFrozenMaxWickets(options.match, meta.inningsNumber, uniqueReconBattingCount)
+    : getMaxWickets(config, uniqueReconBattingCount);
   const safeExternalPenalties = Math.max(
     0,
     options.externalPenaltyRuns && Number.isFinite(options.externalPenaltyRuns)
@@ -1881,7 +2420,8 @@ export function reconstructInningsDeliveries(
     config,
     playerNameMap,
     options.target,
-    safeExternalPenalties
+    safeExternalPenalties,
+    options.match ? { match: options.match } : undefined
   );
 
   const baselineById = captureBaselineSnapshots(
@@ -1890,7 +2430,8 @@ export function reconstructInningsDeliveries(
     battingSide,
     config,
     options.target,
-    safeExternalPenalties
+    safeExternalPenalties,
+    options.match
   );
 
   // Determine whether this is an untouched replay (for ambiguity gating)
@@ -2375,7 +2916,8 @@ export function reconstructInningsDeliveries(
     config,
     playerNameMap,
     options.target,
-    safeExternalPenalties
+    safeExternalPenalties,
+    options.match ? { match: options.match } : undefined
   );
 
   // Hard-block edits/deletions making Innings 1 incomplete while Innings 2 already contains deliveries
